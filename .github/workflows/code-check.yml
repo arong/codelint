@@ -109,7 +109,7 @@ jobs:
           apt-get install -y --no-install-recommends \
             build-essential cmake make git wget lsb-release software-properties-common gnupg \
             libzstd-dev libxml2-dev libedit-dev libncurses-dev zlib1g-dev \
-            git curl zip unzip ca-certificates pkg-config
+            git curl zip unzip ca-certificates pkg-config python3
 
           # Configure git safe directory for container
           git config --global --add safe.directory /__w/codelint/codelint
@@ -150,6 +150,17 @@ jobs:
           
           chmod +x tests/run_lit_tests.sh
           bash tests/run_lit_tests.sh
+
+      - name: Run cpp-review-context tests
+        run: |
+          if [ "${LLVM_VERSION}" = "21" ]; then
+            export CXX=clang++-21
+            export CC=clang-21
+          else
+            export CXX=clang++-15
+            export CC=clang-15
+          fi
+          bash tests/review/run_review_tests.sh
 
       - name: Verify plugin loads (LLVM 15 compatibility check)
         if: matrix.llvm_version == 15

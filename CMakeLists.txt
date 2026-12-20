@@ -115,3 +115,39 @@ add_custom_target(test-lit
     COMMENT "Running lit-style tests"
     VERBATIM
 )
+
+option(CODELINT_BUILD_REVIEW_CONTEXT "Build the cpp-review-context CLI" ON)
+if(CODELINT_BUILD_REVIEW_CONTEXT)
+    add_executable(cpp-review-context
+        src/review/main.cpp
+        src/review/Scanner.cpp
+        src/review/Snapshot.cpp
+        src/review/Query.cpp
+    )
+    target_include_directories(cpp-review-context PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/review
+    )
+    target_compile_definitions(cpp-review-context PRIVATE
+        CODELINT_LLVM_VERSION_MAJOR=${LLVM_VERSION_MAJOR}
+    )
+    target_link_libraries(cpp-review-context PRIVATE
+        clangTooling
+        clangIndex
+        clangFrontend
+        clangAST
+        clangBasic
+        clangLex
+        clangSerialization
+    )
+    set_target_properties(cpp-review-context PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    )
+
+    add_custom_target(test-review-context
+        COMMAND bash ${CMAKE_SOURCE_DIR}/tests/review/run_review_tests.sh
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        DEPENDS cpp-review-context
+        COMMENT "Running cpp-review-context tests"
+        VERBATIM
+    )
+endif()
