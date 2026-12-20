@@ -51,6 +51,18 @@ void process() {
 | **codelint-singleton** | Meyer's Singleton pattern detection | ❌ No | C++ |
 | **codelint-signed-to-unsigned-return** | Signed→unsigned return value detection | ❌ No | C++14/17/20 |
 
+## cpp-review-context
+
+`cpp-review-context` indexes a C/C++ project with Clang and returns cross-file context for an AI reviewer. Full-repository review is the main path: scan once, then query a file, line range, or symbol. A Git diff reuses the same snapshot.
+
+```bash
+cmake --build build --target cpp-review-context
+./build/bin/cpp-review-context scan -p build --snapshot build/review.json
+./build/bin/cpp-review-context query --snapshot build/review.json --file src/controller.cpp --lines 80:160
+```
+
+See [docs/cpp-review-context.md](docs/cpp-review-context.md).
+
 ## codelint-init Features (Semantic Checks)
 
 Focus: **Correctness and safety issues** (Error-level diagnostics)

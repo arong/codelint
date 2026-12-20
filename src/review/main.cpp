@@ -1,0 +1,244 @@
+#include "Query.h"
+#include "Scanner.h"
+#include "Snapshot.h"
+
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Path.h"
+#include "llvm/Support/raw_ostream.h"
+
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+void usage() {
+  llvm::errs() << "cpp-review-context: C/C++ context for AI code review\n\n"
+               << "  cpp-review-context scan -p <build-dir> --snapshot <file> [--root <dir>]\n"
+               << "  cpp-review-context query --snapshot <file> --file <path> [--lines A:B] "
+                  "[--include-source]\n"
+               << "  cpp-review-context query --snapshot <file> --symbol <id>\n"
+               << "  cpp-review-context query --snapshot <file> --batch -\n"
+               << "  cpp-review-context inspect <id> --snapshot <file>\n"
+               << "  cpp-review-context usages|callers|callees <id> --snapshot <file> [--limit N]\n"
+               << "  cpp-review-context diff --snapshot <file> [--base <rev>]\n";
+}
+
+bool takeValue(int& I, int Argc, char** Argv, std::string& Out, std::string& Error) {
+  if (I + 1 >= Argc) {
+    Error = std::string("missing value for ") + Argv[I];
+    return false;
+  }
+  Out = Argv[++I];
+  return true;
+}
+
+int fail(const std::string& Message) {
+  llvm::errs() << "error: " << Message << "\n";
+  return 1;
+}
+
+bool load(const std::string& Path, codelint::review::Snapshot& Snap) {
+  std::string Error;
+  if (!codelint::review::loadSnapshot(Path, Snap, Error)) {
+    llvm::errs() << "error: " << Error << "\n";
+    return false;
+  }
+  return true;
+}
+
+void printJson(const llvm::json::Value& Value) {
+  llvm::outs() << Value << "\n";
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+  if (argc < 2 || std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h") {
+    usage();
+    return argc < 2 ? 1 : 0;
+  }
+
+  const std::string Command = argv[1];
+  std::string CompileDb;
+  std::string SnapshotPath;
+  std::string Root;
+  std::string File;
+  std::string Lines;
+  std::string Symbol;
+  std::string Batch;
+  std::string Base;
+  bool IncludeSource = false;
+  unsigned Limit = 8;
+  unsigned MaxBytes = 12000;
+  std::string Positional;
+
+  for (int I = 2; I < argc; ++I) {
+    std::string Arg = argv[I];
+    std::string Error;
+    if (Arg == "-p" || Arg == "--compile-db") {
+      if (!takeValue(I, argc, argv, CompileDb, Error))
+        return fail(Error);
+    } else if (Arg == "--snapshot") {
+      if (!takeValue(I, argc, argv, SnapshotPath, Error))
+        return fail(Error);
+    } else if (Arg == "--root") {
+      if (!takeValue(I, argc, argv, Root, Error))
+        return fail(Error);
+    } else if (Arg == "--file") {
+      if (!takeValue(I, argc, argv, File, Error))
+        return fail(Error);
+    } else if (Arg == "--lines") {
+      if (!takeValue(I, argc, argv, Lines, Error))
+        return fail(Error);
+    } else if (Arg == "--symbol") {
+      if (!takeValue(I, argc, argv, Symbol, Error))
+        return fail(Error);
+    } else if (Arg == "--batch") {
+      if (!takeValue(I, argc, argv, Batch, Error))
+        return fail(Error);
+    } else if (Arg == "--base") {
+      if (!takeValue(I, argc, argv, Base, Error))
+        return fail(Error);
+    } else if (Arg == "--limit") {
+      std::string Value;
+      if (!takeValue(I, argc, argv, Value, Error))
+        return fail(Error);
+      Limit = static_cast<unsigned>(std::stoul(Value));
+    } else if (Arg == "--max-bytes") {
+      std::string Value;
+      if (!takeValue(I, argc, argv, Value, Error))
+        return fail(Error);
+      MaxBytes = static_cast<unsigned>(std::stoul(Value));
+    } else if (Arg == "--include-source") {
+      IncludeSource = true;
+    } else if (!Arg.empty() && Arg[0] == '-') {
+      return fail("unknown option " + Arg);
+    } else if (Positional.empty()) {
+      Positional = Arg;
+    } else {
+      return fail("unexpected argument " + Arg);
+    }
+  }
+
+  if (SnapshotPath.empty())
+    return fail("--snapshot is required");
+
+  codelint::review::QueryBudget Budget{Limit, MaxBytes};
+
+  if (Command == "scan") {
+    if (CompileDb.empty())
+      return fail("scan requires -p <build-dir>");
+    if (Root.empty()) {
+      llvm::SmallString<256> Cwd;
+      llvm::sys::fs::current_path(Cwd);
+      Root = std::string(Cwd);
+    }
+    llvm::SmallString<256> AbsRoot(Root);
+    llvm::sys::fs::make_absolute(AbsRoot);
+    codelint::review::Snapshot Snap;
+    std::string Error;
+    if (!codelint::review::scanProject(CompileDb, std::string(AbsRoot), Snap, Error))
+      return fail(Error);
+    if (!codelint::review::saveSnapshot(Snap, SnapshotPath, Error))
+      return fail(Error);
+    llvm::json::Array Gaps;
+    for (const auto& Gap : Snap.Gaps)
+      Gaps.push_back(
+          llvm::json::Object{{"kind", Gap.Kind}, {"file", Gap.File}, {"message", Gap.Message}});
+    printJson(llvm::json::Object{
+        {"snapshot", SnapshotPath},
+        {"snapshot_id", Snap.SnapshotId},
+        {"files_indexed", static_cast<int64_t>(Snap.Files.size())},
+        {"symbols", static_cast<int64_t>(Snap.Symbols.size())},
+        {"translation_units", static_cast<int64_t>(Snap.TranslationUnits)},
+        {"translation_units_failed", static_cast<int64_t>(Snap.TranslationUnitsFailed)},
+        {"gaps", std::move(Gaps)}});
+    return 0;
+  }
+
+  codelint::review::Snapshot Snap;
+  if (!load(SnapshotPath, Snap))
+    return 1;
+
+  if (Command == "query") {
+    if (Batch == "-") {
+      std::string Line;
+      while (std::getline(std::cin, Line)) {
+        if (Line.empty())
+          continue;
+        llvm::Expected<llvm::json::Value> Parsed = llvm::json::parse(Line);
+        if (!Parsed)
+          return fail("batch line is not JSON");
+        const llvm::json::Object* Obj = Parsed->getAsObject();
+        if (!Obj)
+          return fail("batch line must be a JSON object");
+        codelint::review::QueryRequest Req;
+        if (auto Id = Obj->getString("id"))
+          Req.RequestId = Id->str();
+        if (auto FileName = Obj->getString("file"))
+          Req.File = FileName->str();
+        if (auto Sym = Obj->getString("symbol"))
+          Req.SymbolId = Sym->str();
+        if (auto Source = Obj->getBoolean("include_source"))
+          Req.IncludeSource = *Source;
+        if (const llvm::json::Array* Range = Obj->getArray("lines")) {
+          if (Range->size() == 2) {
+            if (auto A = (*Range)[0].getAsInteger())
+              Req.StartLine = static_cast<unsigned>(*A);
+            if (auto B = (*Range)[1].getAsInteger())
+              Req.EndLine = static_cast<unsigned>(*B);
+          }
+        }
+        std::string Error;
+        llvm::json::Object Result = codelint::review::queryContext(Snap, Req, Budget, Error);
+        if (!Error.empty())
+          return fail(Error);
+        printJson(std::move(Result));
+      }
+      return 0;
+    }
+
+    codelint::review::QueryRequest Req;
+    Req.File = File;
+    Req.SymbolId = Symbol.empty() ? Positional : Symbol;
+    Req.IncludeSource = IncludeSource;
+    if (!Lines.empty()) {
+      auto Colon = Lines.find(':');
+      if (Colon == std::string::npos)
+        return fail("--lines must look like START:END");
+      Req.StartLine = static_cast<unsigned>(std::stoul(Lines.substr(0, Colon)));
+      Req.EndLine = static_cast<unsigned>(std::stoul(Lines.substr(Colon + 1)));
+    }
+    std::string Error;
+    llvm::json::Object Result = codelint::review::queryContext(Snap, Req, Budget, Error);
+    if (!Error.empty())
+      return fail(Error);
+    printJson(std::move(Result));
+    return 0;
+  }
+
+  if (Command == "inspect" || Command == "usages" || Command == "callers" || Command == "callees") {
+    if (Positional.empty())
+      return fail(Command + " requires a symbol id");
+    std::string Error;
+    llvm::json::Object Result =
+        codelint::review::symbolView(Snap, Positional, Command, Budget, Error);
+    if (!Error.empty())
+      return fail(Error);
+    printJson(std::move(Result));
+    return 0;
+  }
+
+  if (Command == "diff") {
+    std::string Error;
+    llvm::json::Object Result = codelint::review::diffContext(Snap, Base, Budget, Error);
+    if (!Error.empty())
+      return fail(Error);
+    printJson(std::move(Result));
+    return 0;
+  }
+
+  usage();
+  return fail("unknown command " + Command);
+}
