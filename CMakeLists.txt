@@ -118,6 +118,33 @@ add_custom_target(test-lit
 
 option(CODELINT_BUILD_REVIEW_CONTEXT "Build the cpp-review-context CLI" ON)
 if(CODELINT_BUILD_REVIEW_CONTEXT)
+    # LibTooling does not run the compiler driver, so builtin headers are missing
+    # unless the resource directory matches the linked Clang.
+    set(CODELINT_CLANG_HINTS "")
+    if(DEFINED LLVM_TOOLS_BINARY_DIR)
+        list(APPEND CODELINT_CLANG_HINTS "${LLVM_TOOLS_BINARY_DIR}")
+    endif()
+    if(DEFINED CLANG_INSTALL_PREFIX)
+        list(APPEND CODELINT_CLANG_HINTS "${CLANG_INSTALL_PREFIX}/bin")
+    endif()
+    find_program(CODELINT_CLANG_EXECUTABLE
+        NAMES clang clang-${LLVM_VERSION_MAJOR}
+        HINTS ${CODELINT_CLANG_HINTS}
+    )
+    set(CODELINT_CLANG_RESOURCE_DIR "")
+    if(CODELINT_CLANG_EXECUTABLE)
+        execute_process(
+            COMMAND "${CODELINT_CLANG_EXECUTABLE}" -print-resource-dir
+            OUTPUT_VARIABLE CODELINT_CLANG_RESOURCE_DIR
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+        )
+    endif()
+    if(CODELINT_CLANG_RESOURCE_DIR STREQUAL "" OR NOT EXISTS "${CODELINT_CLANG_RESOURCE_DIR}")
+        message(FATAL_ERROR "cpp-review-context needs the Clang resource directory for LLVM ${LLVM_PACKAGE_VERSION}")
+    endif()
+    message(STATUS "cpp-review-context resource dir: ${CODELINT_CLANG_RESOURCE_DIR}")
+
     add_executable(cpp-review-context
         src/review/main.cpp
         src/review/Scanner.cpp
@@ -129,6 +156,7 @@ if(CODELINT_BUILD_REVIEW_CONTEXT)
     )
     target_compile_definitions(cpp-review-context PRIVATE
         CODELINT_LLVM_VERSION_MAJOR=${LLVM_VERSION_MAJOR}
+        "CODELINT_CLANG_RESOURCE_DIR=\"${CODELINT_CLANG_RESOURCE_DIR}\""
     )
     target_link_libraries(cpp-review-context PRIVATE
         clangTooling
