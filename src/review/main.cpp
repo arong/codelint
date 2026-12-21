@@ -160,6 +160,7 @@ int main(int argc, char** argv) {
   codelint::review::Snapshot Snap;
   if (!load(SnapshotPath, Snap))
     return 1;
+  codelint::review::QueryCache Cache(Snap);
 
   if (Command == "query") {
     if (Batch == "-") {
@@ -191,7 +192,7 @@ int main(int argc, char** argv) {
           }
         }
         std::string Error;
-        llvm::json::Object Result = codelint::review::queryContext(Snap, Req, Budget, Error);
+        llvm::json::Object Result = codelint::review::queryContext(Snap, Cache, Req, Budget, Error);
         if (!Error.empty())
           return fail(Error);
         printJson(std::move(Result));
@@ -211,7 +212,7 @@ int main(int argc, char** argv) {
       Req.EndLine = static_cast<unsigned>(std::stoul(Lines.substr(Colon + 1)));
     }
     std::string Error;
-    llvm::json::Object Result = codelint::review::queryContext(Snap, Req, Budget, Error);
+    llvm::json::Object Result = codelint::review::queryContext(Snap, Cache, Req, Budget, Error);
     if (!Error.empty())
       return fail(Error);
     printJson(std::move(Result));
@@ -223,7 +224,7 @@ int main(int argc, char** argv) {
       return fail(Command + " requires a symbol id");
     std::string Error;
     llvm::json::Object Result =
-        codelint::review::symbolView(Snap, Positional, Command, Budget, Error);
+        codelint::review::symbolView(Snap, Cache, Positional, Command, Budget, Error);
     if (!Error.empty())
       return fail(Error);
     printJson(std::move(Result));
@@ -232,7 +233,7 @@ int main(int argc, char** argv) {
 
   if (Command == "diff") {
     std::string Error;
-    llvm::json::Object Result = codelint::review::diffContext(Snap, Base, Budget, Error);
+    llvm::json::Object Result = codelint::review::diffContext(Snap, Cache, Base, Budget, Error);
     if (!Error.empty())
       return fail(Error);
     printJson(std::move(Result));

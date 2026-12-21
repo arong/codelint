@@ -10,11 +10,11 @@ alwaysApply: true
 AI commits must use:
 
 ```
-Sisyphus <sisyphus@codelint.dev>
+Grok Build <cursoragent@cursor.com>
 ```
 
 ```bash
-git commit --author="Sisyphus <sisyphus@codelint.dev>" -m "type: description"
+git commit --author="Grok Build <cursoragent@cursor.com>" -m "type: description"
 ```
 
 ## Hooks
