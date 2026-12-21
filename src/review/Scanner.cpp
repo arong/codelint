@@ -412,7 +412,7 @@ public:
       Slot.Record.Config = Config;
       Slot.Record.Kind = kindName(Info.Kind);
       if (const auto* ND = llvm::dyn_cast<clang::NamedDecl>(D)) {
-        Slot.Record.Name = std::string(ND->getName());
+        Slot.Record.Name = ND->getNameAsString();
         Slot.Record.QualifiedName = ND->getQualifiedNameAsString();
       }
       Slot.Record.Signature = signatureOf(D);
@@ -596,24 +596,43 @@ void mergeSymbol(PendingSymbol& Existing, const PendingSymbol& Incoming) {
   }
 }
 
-const SymbolRecord* enclosing(const std::vector<SymbolRecord>& Symbols, const std::string& File,
-                              unsigned Line, const std::string& Config) {
-  const SymbolRecord* Best = nullptr;
-  unsigned BestSpan = ~0u;
+std::string functionIndexKey(const std::string& Config, const std::string& File) {
+  return Config + "\n" + File;
+}
+
+// Functions grouped by config and definition file. Caller lookup used to scan
+// every symbol for every reference, which does not finish on large generated
+// projects.
+std::map<std::string, std::vector<const SymbolRecord*>>
+buildFunctionIndex(const std::vector<SymbolRecord>& Symbols) {
+  std::map<std::string, std::vector<const SymbolRecord*>> Index;
   for (const SymbolRecord& Sym : Symbols) {
-    if (Sym.Config != Config)
-      continue;
     if (Sym.Kind != "function" && Sym.Kind != "method")
       continue;
     std::string SymFile = Sym.DefFile.empty() ? Sym.File : Sym.DefFile;
-    unsigned Begin = Sym.DefFile.empty() ? Sym.Line : Sym.DefLine;
-    unsigned End = Sym.DefFile.empty() ? Sym.EndLine : Sym.DefEndLine;
-    if (SymFile != File || Begin == 0 || Line < Begin || Line > End)
+    if (SymFile.empty())
+      continue;
+    Index[functionIndexKey(Sym.Config, SymFile)].push_back(&Sym);
+  }
+  return Index;
+}
+
+const SymbolRecord* enclosing(const std::map<std::string, std::vector<const SymbolRecord*>>& Index,
+                              const std::string& File, unsigned Line, const std::string& Config) {
+  auto Found = Index.find(functionIndexKey(Config, File));
+  if (Found == Index.end())
+    return nullptr;
+  const SymbolRecord* Best = nullptr;
+  unsigned BestSpan = ~0u;
+  for (const SymbolRecord* Sym : Found->second) {
+    unsigned Begin = Sym->DefFile.empty() ? Sym->Line : Sym->DefLine;
+    unsigned End = Sym->DefFile.empty() ? Sym->EndLine : Sym->DefEndLine;
+    if (Begin == 0 || Line < Begin || Line > End)
       continue;
     unsigned Span = End - Begin;
     if (Span < BestSpan) {
       BestSpan = Span;
-      Best = &Sym;
+      Best = Sym;
     }
   }
   return Best;
@@ -776,6 +795,7 @@ bool scanProject(const std::string& CompileDbDir, const std::string& Root, Snaps
     IdsByUsr[Base].push_back(Ordered[I].Id);
   }
   Snap.Symbols = std::move(Ordered);
+  auto Functions = buildFunctionIndex(Snap.Symbols);
 
   auto resolveId = [&](const std::string& Config, const std::string& Usr, const std::string& File,
                        const std::string& TuFile) -> std::string {
@@ -806,7 +826,7 @@ bool scanProject(const std::string& CompileDbDir, const std::string& Root, Snaps
     if (!Ref.FromUsr.empty())
       FromId = resolveId(Ref.Config, Ref.FromUsr, Ref.File, Ref.TuFile);
     if (FromId.empty()) {
-      if (const SymbolRecord* Owner = enclosing(Snap.Symbols, Ref.File, Ref.Line, Ref.Config))
+      if (const SymbolRecord* Owner = enclosing(Functions, Ref.File, Ref.Line, Ref.Config))
         FromId = Owner->Id;
     }
     std::string Dedup = FromId + "|" + ToId + "|" + Ref.Kind + "|" + Ref.File + "|" +

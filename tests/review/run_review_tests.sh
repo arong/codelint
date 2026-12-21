@@ -381,6 +381,52 @@ assert all(item.get("qualified_name") != "helper_a" for item in beta["callees"])
 print("cmake assertions passed")
 PY
 
+note "C++ constructors and operators do not abort indexing"
+OPS="$WORKDIR/ops"
+mkdir -p "$OPS/include" "$OPS/src"
+cat > "$OPS/include/counter.h" << 'EOF'
+#pragma once
+struct Counter {
+  Counter();
+  ~Counter();
+  Counter& operator+=(int delta);
+  int value;
+};
+EOF
+cat > "$OPS/src/counter.cpp" << 'EOF'
+#include "counter.h"
+Counter::Counter() : value(0) {}
+Counter::~Counter() {}
+Counter& Counter::operator+=(int delta) {
+  value += delta;
+  return *this;
+}
+EOF
+cat > "$OPS/src/use.cpp" << 'EOF'
+#include "counter.h"
+int bump(Counter& counter) {
+  counter += 2;
+  return counter.value;
+}
+EOF
+write_db "$OPS" "$CXX" "-std=c++17" src/counter.cpp src/use.cpp
+"$TOOL" scan -p "$OPS/build" --snapshot "$OPS/build/review.json" --root "$OPS" > "$OPS/scan.json"
+python3 - "$OPS" "$TOOL" << 'PY'
+import json, subprocess, sys
+proj, tool = sys.argv[1], sys.argv[2]
+scan = json.load(open(proj + "/scan.json"))
+assert scan["translation_units_failed"] == 0, scan
+snap = json.load(open(proj + "/build/review.json"))
+names = {item["name"] for item in snap["symbols"]}
+assert "Counter" in names, names
+assert "operator+=" in names, names
+query = json.loads(subprocess.check_output(
+    [tool, "query", "--snapshot", proj + "/build/review.json", "--file", "src/use.cpp", "--lines", "3:3"],
+    text=True))
+assert any(item.get("qualified_name") == "Counter::operator+=" for item in query["callees"]), query
+print("operator assertions passed")
+PY
+
 note "cmake C++ overloads and multi-line definitions"
 CXXCMAKE="$WORKDIR/cxxcmake"
 mkdir -p "$CXXCMAKE/include" "$CXXCMAKE/src"
