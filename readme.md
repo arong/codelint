@@ -61,7 +61,7 @@ cmake --build build --target cpp-review-context
 ./build/bin/cpp-review-context query --snapshot build/review.json --file src/controller.cpp --lines 80:160
 ```
 
-See [docs/cpp-review-context.md](docs/cpp-review-context.md).
+The trunk pre-release publishes `cpp-review-context-Ubuntu22.04-LLVM15.tar.gz` for Ubuntu 22.04 with LLVM 15. See [docs/cpp-review-context.md](docs/cpp-review-context.md).
 
 ## codelint-init Features (Semantic Checks)
 

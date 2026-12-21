@@ -13,6 +13,8 @@ cmake --build build --target cpp-review-context
 
 On Linux use the LLVM preset for that machine, then build the same target. The project needs a `compile_commands.json`. CMake records the resource directory of the Clang that matches the linked LLVM, so `scan` can find builtin headers such as `stddef.h`.
 
+The trunk pre-release also publishes `cpp-review-context-Ubuntu22.04-LLVM15.tar.gz`, an x86_64 Ubuntu 22.04 binary built with LLVM 15. Install `clang-15` on that system so the recorded resource directory and LLVM runtime libraries are present, then run the extracted `cpp-review-context`.
+
 ## Commands
 
 ```bash
