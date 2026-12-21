@@ -78,6 +78,12 @@ std::string relativePath(const std::string& Root, const std::string& Absolute) {
   llvm::sys::fs::make_absolute(Base);
   llvm::sys::path::remove_dots(Abs, true);
   llvm::sys::path::remove_dots(Base, true);
+  llvm::SmallString<256> RealAbs;
+  llvm::SmallString<256> RealBase;
+  if (!llvm::sys::fs::real_path(Abs, RealAbs))
+    Abs = RealAbs;
+  if (!llvm::sys::fs::real_path(Base, RealBase))
+    Base = RealBase;
   const bool UnderRoot = llvm::StringRef(Abs).size() >= Base.size() &&
                          llvm::StringRef(Abs).substr(0, Base.size()) == llvm::StringRef(Base);
   if (UnderRoot &&
@@ -175,7 +181,7 @@ bool loadSnapshot(const std::string& Path, Snapshot& Snap, std::string& Error) {
   if (auto Format = Obj->getInteger("format"))
     Snap.Format = static_cast<int>(*Format);
   if (Snap.Format != kSnapshotFormat) {
-    Error = "unsupported snapshot format";
+    Error = "unsupported snapshot format; rescan the project";
     return false;
   }
   Snap.SnapshotId = jsonString(Obj, "snapshot_id");

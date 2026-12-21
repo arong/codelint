@@ -8,6 +8,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
+#include <map>
 #include <set>
 #include <sstream>
 
@@ -15,23 +16,11 @@ namespace codelint {
 namespace review {
 namespace {
 
-std::vector<std::string> readLines(const Snapshot& Snap, const std::string& RelPath) {
+std::vector<std::string> readLinesFromDisk(const Snapshot& Snap, const std::string& RelPath) {
   std::vector<std::string> Lines;
   auto Buffer = llvm::MemoryBuffer::getFile(absolutePath(Snap.Root, RelPath));
   if (!Buffer)
     return Lines;
-  llvm::StringRef Text = (*Buffer)->getBuffer();
-  while (!Text.empty()) {
-    auto Split = Text.split('\n');
-    Lines.push_back(std::string(Split.first.rtrim('\r')));
-    Text = Split.second;
-    if (Split.second.empty() && Split.first.empty())
-      break;
-    if (Text.empty() && Split.first.data() != (*Buffer)->getBufferEnd())
-      break;
-  }
-  // The loop above is easy to get wrong on a trailing newline. Rebuild simply.
-  Lines.clear();
   std::string Current;
   for (char C : (*Buffer)->getBuffer()) {
     if (C == '\n') {
@@ -109,7 +98,8 @@ llvm::json::Object symbolJson(const SymbolRecord& Sym) {
                             {"definition_end_line", static_cast<int64_t>(Sym.DefEndLine)}};
 }
 
-llvm::json::Object usageJson(const Snapshot& Snap, const ReferenceRecord& Ref, bool AsCaller) {
+llvm::json::Object usageJson(const Snapshot& Snap, QueryCache& Cache, const ReferenceRecord& Ref,
+                             bool AsCaller) {
   const SymbolRecord* Peer = findSymbol(Snap, AsCaller ? Ref.FromId : Ref.ToId);
   llvm::json::Object Obj;
   Obj["kind"] = Ref.Kind;
@@ -125,18 +115,22 @@ llvm::json::Object usageJson(const Snapshot& Snap, const ReferenceRecord& Ref, b
     Obj["qualified_name"] = "";
     Obj["note"] = "caller could not be resolved to an indexed function";
   }
-  auto Lines = readLines(Snap, Ref.File);
-  Obj["snippet"] = snippet(Lines, Ref.Line, 2);
+  if (Cache.unchanged(Ref.File))
+    Obj["snippet"] = snippet(Cache.lines(Ref.File), Ref.Line, 2);
+  else {
+    Obj["snippet"] = "";
+    Obj["note"] = "source changed after scan; snippet omitted";
+  }
   return Obj;
 }
 
-void addCoverage(llvm::json::Object& Out, const Snapshot& Snap) {
-  std::vector<std::string> Changed;
-  bool Stale = snapshotIsStale(Snap, Changed);
+void addCoverage(llvm::json::Object& Out, const Snapshot& Snap, QueryCache& Cache) {
+  Cache.refreshChangedFiles();
+  bool Stale = Cache.stale();
   Out["snapshot_id"] = Snap.SnapshotId;
   Out["stale"] = Stale;
   llvm::json::Array ChangedJson;
-  for (const std::string& Path : Changed)
+  for (const std::string& Path : Cache.changedFiles())
     ChangedJson.push_back(Path);
   Out["changed_files"] = std::move(ChangedJson);
   llvm::json::Array Gaps;
@@ -177,8 +171,64 @@ void trimToBudget(llvm::json::Object& Out, unsigned MaxBytes) {
 
 } // namespace
 
-llvm::json::Object queryContext(const Snapshot& Snap, const QueryRequest& Request,
-                                const QueryBudget& Budget, std::string& Error) {
+QueryCache::QueryCache(const Snapshot& Snap) : Snap(&Snap) {
+  for (const FileRecord& File : Snap.Files)
+    noteHash(File, sha256File(absolutePath(Snap.Root, File.Path)));
+}
+
+void QueryCache::noteHash(const FileRecord& File, const std::string& Current) {
+  Hashes[File.Path] = Current;
+  const bool Match = !Current.empty() && Current == File.Sha256;
+  if (Match) {
+    if (ChangedSet.erase(File.Path)) {
+      Changed.erase(std::remove(Changed.begin(), Changed.end(), File.Path), Changed.end());
+      LineCache.erase(File.Path);
+    }
+    return;
+  }
+  if (ChangedSet.insert(File.Path).second)
+    Changed.push_back(File.Path);
+  LineCache.erase(File.Path);
+}
+
+void QueryCache::refreshChangedFiles() {
+  if (!Snap)
+    return;
+  std::vector<std::string> Pending = Changed;
+  for (const std::string& Path : Pending) {
+    const FileRecord* File = findFile(*Snap, Path);
+    if (!File)
+      continue;
+    noteHash(*File, sha256File(absolutePath(Snap->Root, Path)));
+  }
+}
+
+bool QueryCache::stale() const {
+  return !Changed.empty();
+}
+
+const std::vector<std::string>& QueryCache::changedFiles() const {
+  return Changed;
+}
+
+bool QueryCache::unchanged(const std::string& RelPath) const {
+  return ChangedSet.count(RelPath) == 0;
+}
+
+const std::vector<std::string>& QueryCache::lines(const std::string& RelPath) {
+  if (!Snap || !unchanged(RelPath))
+    return EmptyLines;
+  auto It = LineCache.find(RelPath);
+  if (It != LineCache.end())
+    return It->second;
+  LineCache[RelPath] = readLinesFromDisk(*Snap, RelPath);
+  return LineCache[RelPath];
+}
+
+llvm::json::Object queryContext(const Snapshot& Snap, QueryCache& Cache,
+                                const QueryRequest& Request, const QueryBudget& Budget,
+                                std::string& Error) {
+  Cache.refreshChangedFiles();
   std::vector<const SymbolRecord*> Targets;
   if (!Request.SymbolId.empty()) {
     const SymbolRecord* Sym = findSymbol(Snap, Request.SymbolId);
@@ -222,7 +272,10 @@ llvm::json::Object queryContext(const Snapshot& Snap, const QueryRequest& Reques
       std::string File = Sym->DefFile.empty() ? Sym->File : Sym->DefFile;
       unsigned Begin = Sym->DefFile.empty() ? Sym->Line : Sym->DefLine;
       unsigned End = Sym->DefFile.empty() ? Sym->EndLine : Sym->DefEndLine;
-      Item["source"] = rangeText(readLines(Snap, File), Begin, End);
+      if (Cache.unchanged(File))
+        Item["source"] = rangeText(Cache.lines(File), Begin, End);
+      else
+        Item["source"] = "";
     }
     TargetJson.push_back(std::move(Item));
   }
@@ -247,17 +300,17 @@ llvm::json::Object queryContext(const Snapshot& Snap, const QueryRequest& Reques
   llvm::json::Object Out;
   if (!Request.RequestId.empty())
     Out["request_id"] = Request.RequestId;
-  addCoverage(Out, Snap);
+  addCoverage(Out, Snap, Cache);
   Out["targets"] = std::move(TargetJson);
   Out["callers_found"] = static_cast<int64_t>(Callers.size());
   Out["callees_found"] = static_cast<int64_t>(Callees.size());
 
   llvm::json::Array CallerJson;
   for (size_t I = 0; I < Callers.size() && I < Budget.Limit; ++I)
-    CallerJson.push_back(usageJson(Snap, Callers[I], true));
+    CallerJson.push_back(usageJson(Snap, Cache, Callers[I], true));
   llvm::json::Array CalleeJson;
   for (size_t I = 0; I < Callees.size() && I < Budget.Limit; ++I)
-    CalleeJson.push_back(usageJson(Snap, Callees[I], false));
+    CalleeJson.push_back(usageJson(Snap, Cache, Callees[I], false));
   Out["callers_shown"] = static_cast<int64_t>(CallerJson.size());
   Out["callees_shown"] = static_cast<int64_t>(CalleeJson.size());
   Out["callers"] = std::move(CallerJson);
@@ -279,7 +332,7 @@ llvm::json::Object queryContext(const Snapshot& Snap, const QueryRequest& Reques
   return Out;
 }
 
-llvm::json::Object symbolView(const Snapshot& Snap, const std::string& SymbolId,
+llvm::json::Object symbolView(const Snapshot& Snap, QueryCache& Cache, const std::string& SymbolId,
                               llvm::StringRef Relation, const QueryBudget& Budget,
                               std::string& Error) {
   const SymbolRecord* Sym = findSymbol(Snap, SymbolId);
@@ -287,13 +340,17 @@ llvm::json::Object symbolView(const Snapshot& Snap, const std::string& SymbolId,
     Error = "unknown symbol id " + SymbolId;
     return {};
   }
+  Cache.refreshChangedFiles();
   llvm::json::Object Out;
-  addCoverage(Out, Snap);
+  addCoverage(Out, Snap, Cache);
   Out["symbol"] = symbolJson(*Sym);
   std::string File = Sym->DefFile.empty() ? Sym->File : Sym->DefFile;
   unsigned Begin = Sym->DefFile.empty() ? Sym->Line : Sym->DefLine;
   unsigned End = Sym->DefFile.empty() ? Sym->EndLine : Sym->DefEndLine;
-  Out["source"] = rangeText(readLines(Snap, File), Begin, End);
+  if (Cache.unchanged(File))
+    Out["source"] = rangeText(Cache.lines(File), Begin, End);
+  else
+    Out["source"] = "";
 
   if (Relation == "inspect")
     return Out;
@@ -313,7 +370,7 @@ llvm::json::Object symbolView(const Snapshot& Snap, const std::string& SymbolId,
   llvm::json::Array Items;
   bool AsCaller = Relation != "callees";
   for (size_t I = 0; I < Hits.size() && I < Budget.Limit; ++I)
-    Items.push_back(usageJson(Snap, Hits[I], AsCaller));
+    Items.push_back(usageJson(Snap, Cache, Hits[I], AsCaller));
   Out["shown"] = static_cast<int64_t>(Items.size());
   Out["truncated"] = Hits.size() > Items.size();
   Out[Relation == "usages" ? "usages" : std::string(Relation)] = std::move(Items);
@@ -417,8 +474,9 @@ std::vector<Hunk> parseDiff(const std::string& Diff) {
 
 } // namespace
 
-llvm::json::Object diffContext(const Snapshot& Snap, const std::string& Base,
+llvm::json::Object diffContext(const Snapshot& Snap, QueryCache& Cache, const std::string& Base,
                                const QueryBudget& Budget, std::string& Error) {
+  Cache.refreshChangedFiles();
   std::string DiffArgsBase = Base;
   if (!DiffArgsBase.empty()) {
     std::string Merge;
@@ -439,7 +497,7 @@ llvm::json::Object diffContext(const Snapshot& Snap, const std::string& Base,
     return {};
 
   llvm::json::Object Out;
-  addCoverage(Out, Snap);
+  addCoverage(Out, Snap, Cache);
   Out["base"] = DiffArgsBase.empty() ? "HEAD" : DiffArgsBase;
   llvm::json::Array Changes;
   for (const Hunk& H : parseDiff(DiffText)) {
@@ -460,7 +518,7 @@ llvm::json::Object diffContext(const Snapshot& Snap, const std::string& Base,
     Req.EndLine = H.NewCount == 0 ? H.NewStart : H.NewStart + H.NewCount - 1;
     Req.IncludeSource = true;
     std::string QueryError;
-    llvm::json::Object Context = queryContext(Snap, Req, Budget, QueryError);
+    llvm::json::Object Context = queryContext(Snap, Cache, Req, Budget, QueryError);
     if (!QueryError.empty()) {
       Item["parsed"] = false;
       Item["note"] = QueryError;

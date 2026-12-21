@@ -6,7 +6,7 @@
 namespace codelint {
 namespace review {
 
-constexpr int kSnapshotFormat = 1;
+constexpr int kSnapshotFormat = 2;
 
 struct FileRecord {
   std::string Path;

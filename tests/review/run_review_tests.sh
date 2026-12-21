@@ -70,6 +70,37 @@ with open(os.path.join(root, "build", "compile_commands.json"), "w") as out:
 PY
 }
 
+# CMake-style database: compile directory is the build dir, each TU has its own
+# -o/-MF paths, and include paths stay relative to that directory.
+write_cmake_db() {
+  local dir="$1"
+  local spec="$2"
+  python3 - "$dir" "$spec" << 'PY'
+import json, os, sys
+root = sys.argv[1]
+spec = json.load(open(sys.argv[2]))
+compiler = spec["compiler"]
+sdk = os.environ.get("SDK_FLAG", "")
+cmds = []
+for item in spec["commands"]:
+    src = os.path.join(root, item["file"])
+    out = item["output"]
+    flags = item.get("flags", "")
+    cmd = (
+        f"{compiler} {item.get('std', '')} {sdk} {flags} -I../include "
+        f"-MD -MT {out} -MF {out}.d -o {out} -c {src}"
+    )
+    cmds.append({
+        "directory": os.path.join(root, "build"),
+        "file": src,
+        "command": " ".join(cmd.split()),
+    })
+os.makedirs(os.path.join(root, "build"), exist_ok=True)
+with open(os.path.join(root, "build", "compile_commands.json"), "w") as out:
+    json.dump(cmds, out)
+PY
+}
+
 # --- full repository, no git ---
 note "full scan without git"
 PROJ="$WORKDIR/nogit"
@@ -147,8 +178,8 @@ PY
 
 # stale snapshot
 printf '\n// changed\n' >> "$PROJ/src/controller.cpp"
-STALE="$("$TOOL" query --snapshot "$PROJ/build/review.json" --file src/controller.cpp --lines 2:5)"
-python3 -c 'import json,sys; data=json.loads(sys.argv[1]); assert data["stale"] is True; assert data["complete"] is False' "$STALE"
+STALE="$("$TOOL" query --snapshot "$PROJ/build/review.json" --file src/controller.cpp --lines 2:5 --include-source)"
+python3 -c 'import json,sys; data=json.loads(sys.argv[1]); assert data["stale"] is True; assert data["complete"] is False; assert all(item.get("source","") == "" for item in data["targets"]); assert all("// changed" not in item.get("snippet","") for item in data.get("callers",[])+data.get("callees",[]))' "$STALE"
 
 # missing database
 if "$TOOL" scan -p "$WORKDIR/missing" --snapshot "$WORKDIR/x.json" >/dev/null 2>"$WORKDIR/missing.err"; then
@@ -175,7 +206,7 @@ echo 'int ok() { return 1; }' > "$BAD/src/ok.cpp"
 echo 'int broken( { return 1; }' > "$BAD/src/broken.cpp"
 write_db "$BAD" "$CXX" "-std=c++17" src/ok.cpp src/broken.cpp
 "$TOOL" scan -p "$BAD/build" --snapshot "$BAD/build/review.json" --root "$BAD" > "$BAD/scan.json"
-python3 -c 'import json,sys; data=json.load(open(sys.argv[1])); assert data["translation_units_failed"] >= 1; assert any(g["kind"]=="parse_failed" for g in data["gaps"])' "$BAD/scan.json"
+python3 -c 'import json,sys; data=json.load(open(sys.argv[1])); assert data["translation_units_failed"] >= 1; gaps=[g for g in data["gaps"] if g["kind"]=="parse_failed"]; assert gaps; assert any("expected" in g["message"] or "error" in g["message"] for g in gaps), gaps' "$BAD/scan.json"
 
 # pure C
 note "pure C project"
@@ -261,6 +292,380 @@ git -C "$GIT" commit -q -m "unsigned"
 rm "$GIT/src/controller.cpp"
 "$TOOL" diff --snapshot "$GIT/build/review.json" > "$GIT/deleted.json"
 python3 -c 'import json,sys; data=json.load(open(sys.argv[1])); assert any(item.get("deleted") or item.get("parsed") is False for item in data["changes"]), data' "$GIT/deleted.json"
+
+# CMake-style commands, builtin headers, cross-file calls, and body slices.
+note "cmake commands keep cross-file identity and body ranges"
+CMAKE="$WORKDIR/cmakeproj"
+mkdir -p "$CMAKE/include" "$CMAKE/src" "$CMAKE/sample"
+cat > "$CMAKE/include/api.h" << 'EOF'
+#pragma once
+#include <stddef.h>
+int api_add(int a, int b);
+size_t api_size(void);
+EOF
+cat > "$CMAKE/src/api.c" << 'EOF'
+#include "api.h"
+int api_add(int a, int b) {
+  int sum = a + b;
+  return sum;
+}
+size_t api_size(void) {
+  size_t n = 4;
+  return n;
+}
+EOF
+cat > "$CMAKE/src/caller.c" << 'EOF'
+#include "api.h"
+int use_api(void) {
+  int value = api_add(2, 3);
+  return value + (int)api_size();
+}
+EOF
+cat > "$CMAKE/sample/alpha.c" << 'EOF'
+int helper_a(void) { return 1; }
+int main(void) {
+  int x = helper_a();
+  return x;
+}
+EOF
+cat > "$CMAKE/sample/beta.c" << 'EOF'
+int helper_b(void) { return 2; }
+int main(void) {
+  int y = 0;
+  y += helper_b();
+  return y;
+}
+EOF
+cat > "$CMAKE/commands.json" << EOF
+{
+  "compiler": "$CC",
+  "commands": [
+    {"file": "src/api.c", "std": "-std=c11", "output": "CMakeFiles/lib.dir/src/api.c.o"},
+    {"file": "src/caller.c", "std": "-std=c11", "output": "CMakeFiles/app.dir/src/caller.c.o"},
+    {"file": "sample/alpha.c", "std": "-std=c11", "output": "CMakeFiles/alpha.dir/sample/alpha.c.o"},
+    {"file": "sample/beta.c", "std": "-std=c11", "output": "CMakeFiles/beta.dir/sample/beta.c.o"}
+  ]
+}
+EOF
+write_cmake_db "$CMAKE" "$CMAKE/commands.json"
+"$TOOL" scan -p "$CMAKE/build" --snapshot "$CMAKE/build/review.json" --root "$CMAKE" > "$CMAKE/scan.json"
+python3 - "$CMAKE" "$TOOL" << 'PY'
+import json, subprocess, sys
+proj, tool = sys.argv[1], sys.argv[2]
+snap_path = proj + "/build/review.json"
+scan = json.load(open(proj + "/scan.json"))
+assert scan["translation_units_failed"] == 0, scan
+assert scan["gaps"] == [], scan
+snap = json.load(open(snap_path))
+adds = [s for s in snap["symbols"] if s["name"] == "api_add"]
+assert len(adds) == 1, adds
+assert adds[0]["definition_end_line"] > adds[0]["definition_line"], adds[0]
+mains = [s for s in snap["symbols"] if s["name"] == "main"]
+assert {s["definition_file"] for s in mains} == {"sample/alpha.c", "sample/beta.c"}, mains
+
+def run(*args):
+    return json.loads(subprocess.check_output([tool, *args], text=True))
+
+body = run("query", "--snapshot", snap_path, "--file", "src/api.c", "--lines", "3:3", "--limit", "20")
+assert any(item["qualified_name"] == "api_add" for item in body["targets"]), body
+header = run("query", "--snapshot", snap_path, "--file", "include/api.h", "--lines", "3:3", "--limit", "20")
+assert any(item["file"] == "src/caller.c" and item["line"] == 3 for item in header["callers"]), header
+defined = run("callers", adds[0]["id"], "--snapshot", snap_path, "--limit", "20")
+assert defined["found"] >= 1, defined
+assert any(item["file"] == "src/caller.c" and item["line"] == 3 for item in defined["callers"]), defined
+
+beta = run("query", "--snapshot", snap_path, "--file", "sample/beta.c", "--lines", "4:4", "--limit", "20")
+assert any(item["qualified_name"] == "main" and item["definition_file"] == "sample/beta.c" for item in beta["targets"]), beta
+assert any(item["qualified_name"] == "helper_b" for item in beta["callees"]), beta
+assert all(item.get("qualified_name") != "helper_a" for item in beta["callees"]), beta
+print("cmake assertions passed")
+PY
+
+note "C++ constructors and operators do not abort indexing"
+OPS="$WORKDIR/ops"
+mkdir -p "$OPS/include" "$OPS/src"
+cat > "$OPS/include/counter.h" << 'EOF'
+#pragma once
+struct Counter {
+  Counter();
+  ~Counter();
+  Counter& operator+=(int delta);
+  int value;
+};
+EOF
+cat > "$OPS/src/counter.cpp" << 'EOF'
+#include "counter.h"
+Counter::Counter() : value(0) {}
+Counter::~Counter() {}
+Counter& Counter::operator+=(int delta) {
+  value += delta;
+  return *this;
+}
+EOF
+cat > "$OPS/src/use.cpp" << 'EOF'
+#include "counter.h"
+int bump(Counter& counter) {
+  counter += 2;
+  return counter.value;
+}
+EOF
+write_db "$OPS" "$CXX" "-std=c++17" src/counter.cpp src/use.cpp
+"$TOOL" scan -p "$OPS/build" --snapshot "$OPS/build/review.json" --root "$OPS" > "$OPS/scan.json"
+python3 - "$OPS" "$TOOL" << 'PY'
+import json, subprocess, sys
+proj, tool = sys.argv[1], sys.argv[2]
+scan = json.load(open(proj + "/scan.json"))
+assert scan["translation_units_failed"] == 0, scan
+snap = json.load(open(proj + "/build/review.json"))
+names = {item["name"] for item in snap["symbols"]}
+assert "Counter" in names, names
+assert "operator+=" in names, names
+query = json.loads(subprocess.check_output(
+    [tool, "query", "--snapshot", proj + "/build/review.json", "--file", "src/use.cpp", "--lines", "3:3"],
+    text=True))
+assert any(item.get("qualified_name") == "Counter::operator+=" for item in query["callees"]), query
+print("operator assertions passed")
+PY
+
+note "cmake C++ overloads and multi-line definitions"
+CXXCMAKE="$WORKDIR/cxxcmake"
+mkdir -p "$CXXCMAKE/include" "$CXXCMAKE/src"
+cat > "$CXXCMAKE/include/scale.h" << 'EOF'
+#pragma once
+int scale(int x);
+int scale(int x, int factor);
+EOF
+cat > "$CXXCMAKE/src/scale.cpp" << 'EOF'
+#include "scale.h"
+int scale(int x) {
+  int value = x;
+  return value;
+}
+int scale(int x, int factor) {
+  int value = x * factor;
+  return value;
+}
+EOF
+cat > "$CXXCMAKE/src/use.cpp" << 'EOF'
+#include "scale.h"
+int use_scale(void) {
+  int once = scale(3);
+  int twice = scale(3, 2);
+  return once + twice;
+}
+EOF
+cat > "$CXXCMAKE/commands.json" << EOF
+{
+  "compiler": "$CXX",
+  "commands": [
+    {"file": "src/scale.cpp", "std": "-std=c++17", "output": "CMakeFiles/scale.dir/src/scale.cpp.o"},
+    {"file": "src/use.cpp", "std": "-std=c++17", "output": "CMakeFiles/use.dir/src/use.cpp.o"}
+  ]
+}
+EOF
+write_cmake_db "$CXXCMAKE" "$CXXCMAKE/commands.json"
+"$TOOL" scan -p "$CXXCMAKE/build" --snapshot "$CXXCMAKE/build/review.json" --root "$CXXCMAKE" > "$CXXCMAKE/scan.json"
+python3 - "$CXXCMAKE" "$TOOL" << 'PY'
+import json, subprocess, sys
+proj, tool = sys.argv[1], sys.argv[2]
+snap_path = proj + "/build/review.json"
+scan = json.load(open(proj + "/scan.json"))
+assert scan["translation_units_failed"] == 0, scan
+
+def run(*args):
+    return json.loads(subprocess.check_output([tool, *args], text=True))
+
+body = run("query", "--snapshot", snap_path, "--file", "src/scale.cpp", "--lines", "3:3", "--limit", "20")
+sigs = {item["signature"] for item in body["targets"]}
+assert "int scale(int)" in sigs, body
+assert "int scale(int, int)" not in sigs, body
+use = run("query", "--snapshot", snap_path, "--file", "src/use.cpp", "--lines", "3:4", "--limit", "20")
+callee_sigs = {item["signature"] for item in use["callees"]}
+assert "int scale(int)" in callee_sigs, use
+assert "int scale(int, int)" in callee_sigs, use
+print("cxx cmake assertions passed")
+PY
+
+note "same source with two macro configurations"
+CFG="$WORKDIR/cfgproj"
+mkdir -p "$CFG/include" "$CFG/src"
+cat > "$CFG/src/cfg.c" << 'EOF'
+#ifdef USE_LEFT
+int left_only(void) { return 11; }
+int cfg_value(void) {
+  int value = left_only();
+  return value;
+}
+#else
+int right_only(void) { return 22; }
+int cfg_value(void) {
+  int value = right_only();
+  return value;
+}
+#endif
+EOF
+cat > "$CFG/commands.json" << EOF
+{
+  "compiler": "$CC",
+  "commands": [
+    {"file": "src/cfg.c", "std": "-std=c11", "flags": "-DUSE_LEFT", "output": "CMakeFiles/left.dir/src/cfg.c.o"},
+    {"file": "src/cfg.c", "std": "-std=c11", "flags": "-DUSE_RIGHT", "output": "CMakeFiles/right.dir/src/cfg.c.o"}
+  ]
+}
+EOF
+write_cmake_db "$CFG" "$CFG/commands.json"
+"$TOOL" scan -p "$CFG/build" --snapshot "$CFG/build/review.json" --root "$CFG" > "$CFG/scan.json"
+python3 - "$CFG" "$TOOL" << 'PY'
+import json, subprocess, sys
+proj, tool = sys.argv[1], sys.argv[2]
+snap = json.load(open(proj + "/build/review.json"))
+scan = json.load(open(proj + "/scan.json"))
+assert scan["translation_units_failed"] == 0, scan
+cfgs = [s for s in snap["symbols"] if s["name"] == "cfg_value"]
+assert len(cfgs) == 2, cfgs
+assert len({s["config"] for s in cfgs}) == 2, cfgs
+
+def run(*args):
+    return json.loads(subprocess.check_output([tool, *args], text=True))
+
+for sym in cfgs:
+    callees = run("callees", sym["id"], "--snapshot", proj + "/build/review.json", "--limit", "20")
+    names = {item["qualified_name"] for item in callees["callees"]}
+    assert names in ({"left_only"}, {"right_only"}), (sym, names)
+print("config assertions passed")
+PY
+
+note "explicit resource dir, missing header, and old snapshot"
+RES="$WORKDIR/resource"
+mkdir -p "$RES/include" "$RES/src"
+echo '#include <stddef.h>' > "$RES/include/sz.h"
+echo 'size_t n(void);' >> "$RES/include/sz.h"
+cat > "$RES/src/sz.c" << 'EOF'
+#include "sz.h"
+size_t n(void) {
+  size_t value = 1;
+  return value;
+}
+EOF
+RESOURCE="$("$CC" -print-resource-dir)"
+cat > "$RES/commands.json" << EOF
+{
+  "compiler": "$CC",
+  "commands": [
+    {"file": "src/sz.c", "std": "-std=c11", "flags": "-resource-dir=$RESOURCE", "output": "CMakeFiles/sz.dir/src/sz.c.o"}
+  ]
+}
+EOF
+write_cmake_db "$RES" "$RES/commands.json"
+"$TOOL" scan -p "$RES/build" --snapshot "$RES/build/review.json" --root "$RES" > "$RES/scan.json"
+python3 -c 'import json,sys; data=json.load(open(sys.argv[1])); assert data["translation_units_failed"]==0, data' "$RES/scan.json"
+
+# An explicit resource directory must be kept. The probe header exists only there.
+PROBE="$WORKDIR/probe"
+mkdir -p "$PROBE/include" "$PROBE/src" "$PROBE/fake-resource/include"
+echo '#define CODELINT_PROBE 7' > "$PROBE/fake-resource/include/codelint_probe.h"
+cat > "$PROBE/src/probe.c" << 'EOF'
+#include <codelint_probe.h>
+int probe(void) {
+  int value = CODELINT_PROBE;
+  return value;
+}
+EOF
+cat > "$PROBE/commands.json" << EOF
+{
+  "compiler": "$CC",
+  "commands": [
+    {"file": "src/probe.c", "std": "-std=c11", "flags": "-resource-dir=$PROBE/fake-resource", "output": "CMakeFiles/probe.dir/src/probe.c.o"}
+  ]
+}
+EOF
+write_cmake_db "$PROBE" "$PROBE/commands.json"
+"$TOOL" scan -p "$PROBE/build" --snapshot "$PROBE/build/review.json" --root "$PROBE" > "$PROBE/scan.json"
+python3 -c 'import json,sys; data=json.load(open(sys.argv[1])); assert data["translation_units_failed"]==0, data' "$PROBE/scan.json"
+
+MISS="$WORKDIR/missinghdr"
+mkdir -p "$MISS/include" "$MISS/src"
+echo 'int ok(void);' > "$MISS/include/ok.h"
+cat > "$MISS/src/ok.c" << 'EOF'
+#include "no_such_review_header.h"
+int ok(void) { return 1; }
+EOF
+write_db "$MISS" "$CC" "-std=c11" src/ok.c
+"$TOOL" scan -p "$MISS/build" --snapshot "$MISS/build/review.json" --root "$MISS" > "$MISS/scan.json"
+python3 -c 'import json,sys; data=json.load(open(sys.argv[1])); assert any("no_such_review_header.h" in g["message"] for g in data["gaps"]), data' "$MISS/scan.json"
+
+python3 - "$CMAKE/build/review.json" "$WORKDIR/old.json" << 'PY'
+import json, sys
+snap = json.load(open(sys.argv[1]))
+snap["format"] = 1
+json.dump(snap, open(sys.argv[2], "w"))
+PY
+if "$TOOL" query --snapshot "$WORKDIR/old.json" --file src/api.c --lines 3:3 >/dev/null 2>"$WORKDIR/old.err"; then
+  echo "FAIL old snapshot format should require a rescan" >&2
+  fail=1
+else
+  grep -q "rescan" "$WORKDIR/old.err"
+fi
+
+note "diff resolves a function body line"
+BODY="$WORKDIR/bodydiff"
+mkdir -p "$BODY/include" "$BODY/src"
+cp "$CMAKE/include/api.h" "$BODY/include/api.h"
+cp "$CMAKE/src/api.c" "$BODY/src/api.c"
+cp "$CMAKE/src/caller.c" "$BODY/src/caller.c"
+cat > "$BODY/commands.json" << EOF
+{
+  "compiler": "$CC",
+  "commands": [
+    {"file": "src/api.c", "std": "-std=c11", "output": "CMakeFiles/lib.dir/src/api.c.o"},
+    {"file": "src/caller.c", "std": "-std=c11", "output": "CMakeFiles/app.dir/src/caller.c.o"}
+  ]
+}
+EOF
+write_cmake_db "$BODY" "$BODY/commands.json"
+git -C "$BODY" init -q
+git -C "$BODY" config user.email "review@example.com"
+git -C "$BODY" config user.name "review"
+git -C "$BODY" add include src
+git -C "$BODY" commit -q -m "base"
+sed -i.bak 's/int sum = a + b;/int sum = a + b + 0;/' "$BODY/src/api.c"
+rm -f "$BODY/src/api.c.bak"
+"$TOOL" scan -p "$BODY/build" --snapshot "$BODY/build/review.json" --root "$BODY" > /dev/null
+"$TOOL" diff --snapshot "$BODY/build/review.json" > "$BODY/diff.json"
+python3 - "$BODY/diff.json" << 'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+found = False
+for change in data["changes"]:
+    context = change.get("context") or {}
+    for target in context.get("targets", []):
+        if target.get("qualified_name") == "api_add" and target.get("definition_end_line", 0) > target.get("definition_line", 0):
+            found = True
+assert found, data
+print("body diff assertions passed")
+PY
+
+note "batch matches single queries"
+python3 - "$CMAKE" "$TOOL" << 'PY'
+import json, subprocess, sys, time
+proj, tool = sys.argv[1], sys.argv[2]
+snap = proj + "/build/review.json"
+single = json.loads(subprocess.check_output(
+    [tool, "query", "--snapshot", snap, "--file", "src/api.c", "--lines", "3:3", "--limit", "20"],
+    text=True))
+req = [{"id": str(i), "file": "src/api.c", "lines": [3, 3]} for i in range(80)]
+stdin = "".join(json.dumps(item) + "\n" for item in req)
+start = time.monotonic()
+out = subprocess.check_output(
+    [tool, "query", "--snapshot", snap, "--batch", "-", "--limit", "20"],
+    input=stdin, text=True)
+elapsed = time.monotonic() - start
+rows = [json.loads(line) for line in out.splitlines() if line.strip()]
+assert len(rows) == 80, len(rows)
+for row in rows:
+    assert [t["qualified_name"] for t in row["targets"]] == [t["qualified_name"] for t in single["targets"]]
+print("batch assertions passed", round(elapsed * 1000, 1), "ms")
+PY
 
 if [[ "$fail" -ne 0 ]]; then
   echo "review tests failed" >&2
