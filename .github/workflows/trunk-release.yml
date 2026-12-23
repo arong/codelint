@@ -60,12 +60,26 @@ jobs:
           ls -la build/lib/
           file build/lib/codelint-core.so
 
+      - name: Verify cpp-review-context
+        run: |
+          ls -la build/bin/
+          file build/bin/cpp-review-context
+          build/bin/cpp-review-context --help
+          if ldd build/bin/cpp-review-context | grep -q 'not found'; then
+            ldd build/bin/cpp-review-context
+            exit 1
+          fi
+          RESOURCE_DIR=$(clang-${LLVM_VERSION} -print-resource-dir)
+          test -d "${RESOURCE_DIR}"
+          echo "Clang resource dir: ${RESOURCE_DIR}"
+
       - name: Create release package
         env:
           CODELINT_VERSION: ${{ steps.version.outputs.codelint_version }}
         run: |
-          chmod +x packaging/scripts/bundle_plugin.sh
+          chmod +x packaging/scripts/bundle_plugin.sh packaging/scripts/bundle_review_context.sh
           ./packaging/scripts/bundle_plugin.sh
+          ./packaging/scripts/bundle_review_context.sh
 
       - name: Verify package
         run: |
@@ -73,6 +87,8 @@ jobs:
           ls -la package-output/
           PACKAGE_DIR=$(ls -d package-output/codelint-core-* | head -1)
           tar -tzf "${PACKAGE_DIR}.tar.gz"
+          REVIEW_DIR=$(ls -d package-output/cpp-review-context-* | head -1)
+          tar -tzf "${REVIEW_DIR}.tar.gz"
 
       - name: Test plugin with system clang-tidy
         run: |
@@ -100,11 +116,51 @@ jobs:
           echo "$OUT" | grep -q 'codelint'
           echo "✅ LLVM ${LLVM_VERSION} plugin emitted a codelint diagnostic"
 
+      - name: Test packaged cpp-review-context
+        run: |
+          REVIEW_DIR=$(ls -d package-output/cpp-review-context-* | head -1)
+          SMOKE=/tmp/review-smoke
+          rm -rf "${SMOKE}"
+          mkdir -p "${SMOKE}/src" "${SMOKE}/build"
+          cat > "${SMOKE}/src/add.c" << 'EOF'
+          int add(int a, int b) { return a + b; }
+          EOF
+          cat > "${SMOKE}/build/compile_commands.json" << EOF
+          [
+            {
+              "directory": "${SMOKE}",
+              "command": "clang-${LLVM_VERSION} -c src/add.c -o src/add.o",
+              "file": "src/add.c"
+            }
+          ]
+          EOF
+
+          "${REVIEW_DIR}/cpp-review-context" --help
+          "${REVIEW_DIR}/cpp-review-context" scan \
+            -p "${SMOKE}/build" \
+            --snapshot "${SMOKE}/build/review.json" \
+            --root "${SMOKE}" > "${SMOKE}/scan.json"
+          python3 - "${SMOKE}/scan.json" << 'PY'
+          import json, sys
+          scan = json.load(open(sys.argv[1]))
+          assert scan["translation_units"] == 1, scan
+          assert scan["translation_units_failed"] == 0, scan
+          assert scan["files_indexed"] >= 1, scan
+          print("packaged cpp-review-context scan passed")
+          PY
+
       - name: Upload release package artifact
         uses: actions/upload-artifact@v4
         with:
           name: codelint-core-package-linux
           path: package-output/codelint-core-*.tar.gz
+          retention-days: 5
+
+      - name: Upload cpp-review-context package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cpp-review-context-package-linux
+          path: package-output/cpp-review-context-*.tar.gz
           retention-days: 5
 
   package-vscode-extension:
@@ -184,6 +240,7 @@ jobs:
           mkdir -p release-assets
 
           cp artifacts/codelint-core-package-linux/codelint-core-*.tar.gz release-assets/
+          cp artifacts/cpp-review-context-package-linux/cpp-review-context-*.tar.gz release-assets/
           cp artifacts/vscode-codelint-vsix/*.vsix release-assets/
 
           ls -la release-assets/
@@ -198,6 +255,11 @@ jobs:
           - Commit: \`${GITHUB_SHA}\`
           - Subject: ${SUBJECT}
           - Version: \`0.0.0-trunk.${SHORT_SHA}\`
+
+          Assets:
+          - \`codelint-core-Ubuntu22.04-LLVM15.tar.gz\`
+          - \`cpp-review-context-Ubuntu22.04-LLVM15.tar.gz\`
+          - VS Code extension VSIX
 
           This pre-release is overwritten on every push to \`main\`.
           Stable releases use \`v*\` tags."
