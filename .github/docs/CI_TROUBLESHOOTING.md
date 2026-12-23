@@ -70,6 +70,8 @@ apt-get install -y build-essential cmake git wget
 
 **Trunk vs Stable：** Trunk 始终只有一个 `trunk` tag / Pre-release，每次 main 推送会重建并覆盖附件；Stable 使用 `vX.Y.Z` tag，发布后不可变。下载 trunk 包请用 Releases 页的 **Trunk (Pre-release)**，不要为 trunk 另打一次性 tag。
 
+Trunk 附件包括 `codelint-core-Ubuntu22.04-LLVM15.tar.gz`、`cpp-review-context-Ubuntu22.04-LLVM15.tar.gz` 和 VS Code 扩展 VSIX。`cpp-review-context` 这份是 Ubuntu 22.04 上用 LLVM 15 编出来的二进制。正式 `v*` 发布目前仍只带插件包和 VSIX。
+
 ### CI 流程详情
 
 **ci.yml** 主要步骤：
