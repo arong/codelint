@@ -129,8 +129,8 @@ jobs:
           [
             {
               "directory": "${SMOKE}",
-              "command": "clang-${LLVM_VERSION} -c src/add.c -o src/add.o",
-              "file": "src/add.c"
+              "command": "clang-${LLVM_VERSION} -c ${SMOKE}/src/add.c -o ${SMOKE}/src/add.o",
+              "file": "${SMOKE}/src/add.c"
             }
           ]
           EOF
