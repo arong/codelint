@@ -667,6 +667,34 @@ for row in rows:
 print("batch assertions passed", round(elapsed * 1000, 1), "ms")
 PY
 
+note "relative compile database paths from another cwd"
+REL="$WORKDIR/relative"
+mkdir -p "$REL/src" "$REL/build"
+cat > "$REL/src/add.c" << 'EOF'
+int add(int a, int b) { return a + b; }
+EOF
+python3 - "$REL" "$CC" << 'PY'
+import json, os, sys
+root, compiler = sys.argv[1], sys.argv[2]
+sdk = os.environ.get("SDK_FLAG", "")
+cmd = f"{compiler} {sdk} -c src/add.c -o src/add.o".strip()
+with open(os.path.join(root, "build", "compile_commands.json"), "w") as out:
+    json.dump([{"directory": root, "file": "src/add.c", "command": " ".join(cmd.split())}], out)
+PY
+(
+  cd "$ROOT"
+  "$TOOL" scan -p "$REL/build" --snapshot "$REL/build/review.json" --root "$REL" > "$REL/scan.json"
+)
+python3 - "$REL/scan.json" << 'PY'
+import json, sys
+scan = json.load(open(sys.argv[1]))
+assert scan["translation_units"] == 1, scan
+assert scan["translation_units_failed"] == 0, scan
+assert scan["files_indexed"] >= 1, scan
+assert scan["symbols"] >= 1, scan
+print("relative compile database assertions passed")
+PY
+
 if [[ "$fail" -ne 0 ]]; then
   echo "review tests failed" >&2
   exit 1

@@ -68,6 +68,17 @@ std::string normalizePath(const std::string& Directory, const std::string& Path)
   return std::string(Out);
 }
 
+// compile_commands.json may store "file" relative to "directory". ClangTool
+// otherwise resolves that relative path against the process cwd.
+std::string absoluteCompileFile(const clang::tooling::CompileCommand& Command,
+                                const std::string& Fallback, const std::string& Root) {
+  std::string Directory = Command.Directory.empty() ? Root : Command.Directory;
+  llvm::SmallString<256> AbsDir(Directory);
+  llvm::sys::fs::make_absolute(AbsDir);
+  const std::string Raw = Command.Filename.empty() ? Fallback : Command.Filename;
+  return normalizePath(std::string(AbsDir), Raw);
+}
+
 bool isSourceArgument(const std::string& Arg, const clang::tooling::CompileCommand& Cmd) {
   if (Arg.empty() || Arg[0] == '-')
     return false;
@@ -147,8 +158,11 @@ public:
 
   std::vector<clang::tooling::CompileCommand>
   getCompileCommands(llvm::StringRef FilePath) const override {
-    if (FilePath == Command.Filename || normalizePath(Command.Directory, std::string(FilePath)) ==
-                                            normalizePath(Command.Directory, Command.Filename))
+    if (FilePath == Command.Filename)
+      return {Command};
+    const std::string Wanted = absoluteCompileFile(Command, Command.Filename, Command.Directory);
+    const std::string Got = absoluteCompileFile(Command, std::string(FilePath), Command.Directory);
+    if (Wanted == Got)
       return {Command};
     return {};
   }
@@ -688,11 +702,11 @@ bool scanProject(const std::string& CompileDbDir, const std::string& Root, Snaps
       injectResourceDir(Command);
       const std::string Config = configKey(Command);
       Configs.insert(Config);
-      const std::string TuFile =
-          relativePath(Root, Command.Filename.empty() ? Source : Command.Filename);
+      Command.Filename = absoluteCompileFile(Command, Source, Root);
+      const std::string TuFile = relativePath(Root, Command.Filename);
       auto CollectorPtr = std::make_shared<Collector>(Root, Config, TuFile, Command.Directory);
       SingleCommandDatabase One(Command);
-      clang::tooling::ClangTool Tool(One, {Command.Filename.empty() ? Source : Command.Filename});
+      clang::tooling::ClangTool Tool(One, {Command.Filename});
       ErrorCounter Diagnostics;
       Tool.setDiagnosticConsumer(&Diagnostics);
 
