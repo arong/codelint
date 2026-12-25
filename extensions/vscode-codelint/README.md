@@ -1,5 +1,7 @@
 # Codelint for VS Code
 
+Repository index: [readme.md](../../readme.md). Plugin reference: [codelint-core.md](../../docs/codelint-core.md).
+
 Runs [codelint-core](https://github.com/arong/codelint) clang-tidy checks inside VS Code: Problems panel diagnostics, lint on save, and whole-file fixes.
 
 The extension does **not** bundle LLVM or the plugin. It spawns your local `clang-tidy` with `--load=<codelint-core>`.

@@ -1,4 +1,6 @@
-# Using codelint as a clang-tidy Plugin
+# Using codelint-core as a clang-tidy Plugin
+
+Repository index: [readme.md](../readme.md). Plugin reference: [codelint-core.md](codelint-core.md).
 
 ## Installation
 
@@ -16,7 +18,7 @@ cmake --build build
 ### Install to clang-tidy library directory
 
 ```bash
-sudo cp build/lib/codelint-plugin.so /usr/local/lib/clang-tidy/
+sudo cp build/lib/codelint-core.so /usr/local/lib/clang-tidy/
 ```
 
 ## Usage
@@ -25,18 +27,18 @@ sudo cp build/lib/codelint-plugin.so /usr/local/lib/clang-tidy/
 
 ```bash
 # Load plugin with specific checks
-clang-tidy --load=/usr/local/lib/clang-tidy/codelint-plugin.so \
+clang-tidy --load=/usr/local/lib/clang-tidy/codelint-core.so \
            --checks='codelint-*' \
            main.cpp
 
 # With compilation database
-clang-tidy --load=codelint-plugin.so \
+clang-tidy --load=codelint-core.so \
            --checks='codelint-*' \
            -p build \
            src/**/*.cpp
 
 # Apply fixes automatically
-clang-tidy --load=codelint-plugin.so \
+clang-tidy --load=codelint-core.so \
            --checks='codelint-*' \
            --fix \
            main.cpp
@@ -55,13 +57,13 @@ HeaderFilterRegex: '.*'
 
 ```bash
 # Only initialization checks
-clang-tidy --load=codelint-plugin.so \
+clang-tidy --load=codelint-core.so \
            --checks='codelint-init' \
            main.cpp
 
-# Only global/singleton
-clang-tidy --load=codelint-plugin.so \
-           --checks='codelint-global,codelint-singleton' \
+# Singleton only
+clang-tidy --load=codelint-core.so \
+           --checks='codelint-singleton' \
            src/**/*.cpp
 ```
 
@@ -79,7 +81,7 @@ clang-tidy --export-fixes=fixes.yaml main.cpp
 # JSON (via clang-tidy-diff)
 git diff -U0 HEAD^ | clang-tidy-diff.py \
   --clang-tidy-binary clang-tidy \
-  --load codelint-plugin.so
+  --load codelint-core.so
 
 # SARIF (for CI)
 clang-tidy --checks='codelint-*' main.cpp | \
@@ -107,7 +109,7 @@ jobs:
           cmake -B build
           cmake --build build
       - name: Run codelint
-        run: clang-tidy --load=build/lib/codelint-plugin.so \
+        run: clang-tidy --load=build/lib/codelint-core.so \
                         --checks='codelint-*' \
                         -p build \
                         src/**/*.cpp
@@ -115,11 +117,7 @@ jobs:
 
 ## Available Checks
 
-| Check | Purpose | Auto-fix |
-|-------|---------|----------|
-| `codelint-init` | Variable initialization style | ✅ Yes |
-| `codelint-global` | Global variable detection | ❌ No |
-| `codelint-singleton` | Meyer's Singleton pattern | ❌ No |
+The current check list is in [codelint-core.md](codelint-core.md).
 
 ## Differences from Standalone codelint
 
