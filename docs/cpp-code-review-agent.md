@@ -1,6 +1,6 @@
 # C/C++ Code Review Agent：如何让 LLM 用好 clangd 和 LSP
 
-实现入口见 [cpp-review-context](cpp-review-context.md)。下面保留设计讨论。
+Repository index: [readme.md](../readme.md). 实现入口见 [cpp-review-context](cpp-review-context.md)。下面保留设计讨论。
 
 设计建议 · 2026-12-20 · 面向已有 LSP 支持的 Code Review Agent
 
