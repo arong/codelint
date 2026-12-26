@@ -605,31 +605,32 @@ public:
                           clang::CharSourceRange, clang::OptionalFileEntryRef File, llvm::StringRef,
                           llvm::StringRef, const clang::Module*, bool,
                           clang::SrcMgr::CharacteristicKind FileType) override {
-    if (!File || FileType == clang::SrcMgr::C_System || FileType == clang::SrcMgr::C_ExternCSystem)
-      return;
-    Data->addInclude(std::string(File->getName()));
+    recordInclude(File, FileType);
   }
 #elif CODELINT_LLVM_VERSION_MAJOR >= 16
   void InclusionDirective(clang::SourceLocation, const clang::Token&, llvm::StringRef, bool,
                           clang::CharSourceRange, clang::OptionalFileEntryRef File, llvm::StringRef,
                           llvm::StringRef, const clang::Module*,
                           clang::SrcMgr::CharacteristicKind FileType) override {
-    if (!File || FileType == clang::SrcMgr::C_System || FileType == clang::SrcMgr::C_ExternCSystem)
-      return;
-    Data->addInclude(std::string(File->getName()));
+    recordInclude(File, FileType);
   }
 #else
   void InclusionDirective(clang::SourceLocation, const clang::Token&, llvm::StringRef, bool,
-                          clang::CharSourceRange, const clang::FileEntry* File, llvm::StringRef,
-                          llvm::StringRef, const clang::Module*,
+                          clang::CharSourceRange, llvm::Optional<clang::FileEntryRef> File,
+                          llvm::StringRef, llvm::StringRef, const clang::Module*,
                           clang::SrcMgr::CharacteristicKind FileType) override {
-    if (!File || FileType == clang::SrcMgr::C_System || FileType == clang::SrcMgr::C_ExternCSystem)
-      return;
-    Data->addInclude(std::string(File->getName()));
+    recordInclude(File, FileType);
   }
 #endif
 
 private:
+  template <typename FileRef>
+  void recordInclude(const FileRef& File, clang::SrcMgr::CharacteristicKind FileType) {
+    if (!File || FileType == clang::SrcMgr::C_System || FileType == clang::SrcMgr::C_ExternCSystem)
+      return;
+    Data->addInclude(std::string(File->getName()));
+  }
+
   Collector* Data;
 };
 

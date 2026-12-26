@@ -101,11 +101,7 @@ std::string templateArgList(const clang::FunctionDecl* FD, clang::ASTContext& Ct
       Out += ",";
     std::string One;
     llvm::raw_string_ostream OS(One);
-#if CODELINT_LLVM_VERSION_MAJOR >= 18
     Args->get(I).print(namePolicy(Ctx), OS, false);
-#else
-    Args->get(I).print(namePolicy(Ctx), OS);
-#endif
     Out += compactType(One);
   }
   Out += ">";
