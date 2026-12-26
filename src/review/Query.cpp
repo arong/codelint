@@ -70,19 +70,6 @@ std::string rangeText(const std::vector<std::string>& Lines, unsigned Begin, uns
   return Out;
 }
 
-bool overlaps(const SymbolRecord& Sym, const std::string& File, unsigned Start, unsigned End) {
-  auto hit = [&](const std::string& SymFile, unsigned A, unsigned B) {
-    if (SymFile != File || A == 0)
-      return false;
-    if (B < A)
-      B = A;
-    if (Start == 0)
-      return true;
-    return !(B < Start || A > End);
-  };
-  return hit(Sym.File, Sym.Line, Sym.EndLine) || hit(Sym.DefFile, Sym.DefLine, Sym.DefEndLine);
-}
-
 llvm::json::Object symbolJson(const SymbolRecord& Sym) {
   return llvm::json::Object{{"id", Sym.Id},
                             {"name", Sym.Name},
@@ -98,9 +85,25 @@ llvm::json::Object symbolJson(const SymbolRecord& Sym) {
                             {"definition_end_line", static_cast<int64_t>(Sym.DefEndLine)}};
 }
 
-llvm::json::Object usageJson(const Snapshot& Snap, QueryCache& Cache, const ReferenceRecord& Ref,
+const SymbolRecord* matchPeer(const std::vector<SymbolRecord>& Symbols, const std::string& Config) {
+  if (Symbols.empty())
+    return nullptr;
+  if (!Config.empty()) {
+    for (const SymbolRecord& Sym : Symbols) {
+      if (Sym.Config == Config)
+        return &Sym;
+    }
+  }
+  return &Symbols.front();
+}
+
+llvm::json::Object usageJson(IndexStore& Store, QueryCache& Cache, const ReferenceRecord& Ref,
                              bool AsCaller) {
-  const SymbolRecord* Peer = findSymbol(Snap, AsCaller ? Ref.FromId : Ref.ToId);
+  std::vector<SymbolRecord> Peers;
+  const std::string& PeerId = AsCaller ? Ref.FromId : Ref.ToId;
+  if (!PeerId.empty())
+    Store.findSymbolsByUrn(PeerId, Ref.Config, Peers);
+  const SymbolRecord* Peer = matchPeer(Peers, Ref.Config);
   llvm::json::Object Obj;
   Obj["kind"] = Ref.Kind;
   Obj["file"] = Ref.File;
@@ -115,6 +118,7 @@ llvm::json::Object usageJson(const Snapshot& Snap, QueryCache& Cache, const Refe
     Obj["qualified_name"] = "";
     Obj["note"] = "caller could not be resolved to an indexed function";
   }
+  Cache.watch(Ref.File);
   if (Cache.unchanged(Ref.File))
     Obj["snippet"] = snippet(Cache.lines(Ref.File), Ref.Line, 2);
   else {
@@ -124,7 +128,8 @@ llvm::json::Object usageJson(const Snapshot& Snap, QueryCache& Cache, const Refe
   return Obj;
 }
 
-void addCoverage(llvm::json::Object& Out, const Snapshot& Snap, QueryCache& Cache) {
+void addCoverage(llvm::json::Object& Out, IndexStore& Store, const Snapshot& Snap,
+                 QueryCache& Cache) {
   Cache.refreshChangedFiles();
   bool Stale = Cache.stale();
   Out["snapshot_id"] = Snap.SnapshotId;
@@ -133,13 +138,15 @@ void addCoverage(llvm::json::Object& Out, const Snapshot& Snap, QueryCache& Cach
   for (const std::string& Path : Cache.changedFiles())
     ChangedJson.push_back(Path);
   Out["changed_files"] = std::move(ChangedJson);
-  llvm::json::Array Gaps;
-  for (const GapRecord& Gap : Snap.Gaps) {
-    Gaps.push_back(
+  std::vector<GapRecord> Gaps;
+  Store.loadGaps(Gaps);
+  llvm::json::Array GapsJson;
+  for (const GapRecord& Gap : Gaps) {
+    GapsJson.push_back(
         llvm::json::Object{{"kind", Gap.Kind}, {"file", Gap.File}, {"message", Gap.Message}});
   }
-  Out["gaps"] = std::move(Gaps);
-  Out["complete"] = !Stale && Snap.Gaps.empty();
+  Out["gaps"] = std::move(GapsJson);
+  Out["complete"] = !Stale && Gaps.empty();
   if (Stale)
     Out["warning"] = "snapshot does not match the files on disk; rescan before trusting references";
 }
@@ -169,11 +176,20 @@ void trimToBudget(llvm::json::Object& Out, unsigned MaxBytes) {
   Out["truncated_for_budget"] = serialize(Out).size() > MaxBytes;
 }
 
+bool collectIds(IndexStore& Store, const std::vector<SymbolRecord>& Symbols,
+                std::vector<int64_t>& Ids) {
+  Ids.clear();
+  for (const SymbolRecord& Sym : Symbols) {
+    int64_t Id = 0;
+    if (Store.symbolRowId(Sym.Id, Sym.Config, Id))
+      Ids.push_back(Id);
+  }
+  return !Ids.empty();
+}
+
 } // namespace
 
-QueryCache::QueryCache(const Snapshot& Snap) : Snap(&Snap) {
-  for (const FileRecord& File : Snap.Files)
-    noteHash(File, sha256File(absolutePath(Snap.Root, File.Path)));
+QueryCache::QueryCache(IndexStore& Store, const Snapshot& Snap) : Store(&Store), Snap(&Snap) {
 }
 
 void QueryCache::noteHash(const FileRecord& File, const std::string& Current) {
@@ -191,15 +207,27 @@ void QueryCache::noteHash(const FileRecord& File, const std::string& Current) {
   LineCache.erase(File.Path);
 }
 
+void QueryCache::watch(const std::string& RelPath) {
+  if (!Store || !Snap || RelPath.empty() || Hashes.count(RelPath))
+    return;
+  FileRecord File;
+  if (!Store->findFile(RelPath, File)) {
+    File.Path = RelPath;
+    File.Sha256.clear();
+    File.Indexed = false;
+  }
+  noteHash(File, sha256File(absolutePath(Snap->Root, RelPath)));
+}
+
 void QueryCache::refreshChangedFiles() {
-  if (!Snap)
+  if (!Store || !Snap)
     return;
   std::vector<std::string> Pending = Changed;
   for (const std::string& Path : Pending) {
-    const FileRecord* File = findFile(*Snap, Path);
-    if (!File)
+    FileRecord File;
+    if (!Store->findFile(Path, File))
       continue;
-    noteHash(*File, sha256File(absolutePath(Snap->Root, Path)));
+    noteHash(File, sha256File(absolutePath(Snap->Root, Path)));
   }
 }
 
@@ -225,30 +253,29 @@ const std::vector<std::string>& QueryCache::lines(const std::string& RelPath) {
   return LineCache[RelPath];
 }
 
-llvm::json::Object queryContext(const Snapshot& Snap, QueryCache& Cache,
+llvm::json::Object queryContext(IndexStore& Store, const Snapshot& Snap, QueryCache& Cache,
                                 const QueryRequest& Request, const QueryBudget& Budget,
                                 std::string& Error) {
   Cache.refreshChangedFiles();
-  std::vector<const SymbolRecord*> Targets;
+  std::vector<SymbolRecord> Targets;
   if (!Request.SymbolId.empty()) {
-    const SymbolRecord* Sym = findSymbol(Snap, Request.SymbolId);
-    if (!Sym) {
+    Store.findSymbolsByUrn(Request.SymbolId, Request.Config, Targets);
+    if (Targets.empty()) {
       Error = "unknown symbol id " + Request.SymbolId;
       return {};
     }
-    Targets.push_back(Sym);
   } else {
     if (Request.File.empty()) {
       Error = "query needs --file or --symbol";
       return {};
     }
     std::string Rel = relativePath(Snap.Root, absolutePath(Snap.Root, Request.File));
-    const FileRecord* File = findFile(Snap, Rel);
-    if (!File) {
+    FileRecord File;
+    if (!Store.findFile(Rel, File)) {
       Error = "file is not in the snapshot: " + Rel;
       return {};
     }
-    if (!File->Indexed) {
+    if (!File.Indexed) {
       Error = "file was not indexed: " + Rel;
       return {};
     }
@@ -257,21 +284,26 @@ llvm::json::Object queryContext(const Snapshot& Snap, QueryCache& Cache,
       Error = "line range end is before start";
       return {};
     }
-    for (const SymbolRecord& Sym : Snap.Symbols) {
-      if (overlaps(Sym, Rel, Request.StartLine, End))
-        Targets.push_back(&Sym);
-    }
+    Cache.watch(Rel);
+    Store.findSymbolsInRange(Rel, Request.StartLine, End, Targets);
   }
 
-  std::set<std::string> TargetIds;
+  for (const SymbolRecord& Sym : Targets) {
+    Cache.watch(Sym.File);
+    if (!Sym.DefFile.empty())
+      Cache.watch(Sym.DefFile);
+  }
+
+  std::vector<int64_t> TargetIds;
+  collectIds(Store, Targets, TargetIds);
   llvm::json::Array TargetJson;
-  for (const SymbolRecord* Sym : Targets) {
-    TargetIds.insert(Sym->Id);
-    llvm::json::Object Item = symbolJson(*Sym);
+  for (const SymbolRecord& Sym : Targets) {
+    llvm::json::Object Item = symbolJson(Sym);
     if (Request.IncludeSource) {
-      std::string File = Sym->DefFile.empty() ? Sym->File : Sym->DefFile;
-      unsigned Begin = Sym->DefFile.empty() ? Sym->Line : Sym->DefLine;
-      unsigned End = Sym->DefFile.empty() ? Sym->EndLine : Sym->DefEndLine;
+      std::string File = Sym.DefFile.empty() ? Sym.File : Sym.DefFile;
+      unsigned Begin = Sym.DefFile.empty() ? Sym.Line : Sym.DefLine;
+      unsigned End = Sym.DefFile.empty() ? Sym.EndLine : Sym.DefEndLine;
+      Cache.watch(File);
       if (Cache.unchanged(File))
         Item["source"] = rangeText(Cache.lines(File), Begin, End);
       else
@@ -282,35 +314,42 @@ llvm::json::Object queryContext(const Snapshot& Snap, QueryCache& Cache,
 
   std::vector<ReferenceRecord> Callers;
   std::vector<ReferenceRecord> Callees;
+  std::vector<ReferenceRecord> ToRefs;
+  std::vector<ReferenceRecord> FromRefs;
+  Store.refsTo(TargetIds, {"call", "dynamic_call"}, ToRefs);
+  Store.refsFrom(TargetIds, {"call", "dynamic_call"}, FromRefs);
   std::set<std::string> SeenCaller;
   std::set<std::string> SeenCallee;
-  for (const ReferenceRecord& Ref : Snap.References) {
-    if (TargetIds.count(Ref.ToId) && (Ref.Kind == "call" || Ref.Kind == "dynamic_call")) {
-      std::string Key = Ref.FromId + "@" + Ref.File + ":" + std::to_string(Ref.Line);
-      if (SeenCaller.insert(Key).second)
-        Callers.push_back(Ref);
-    }
-    if (TargetIds.count(Ref.FromId) && (Ref.Kind == "call" || Ref.Kind == "dynamic_call")) {
-      std::string Key = Ref.ToId + "@" + Ref.File + ":" + std::to_string(Ref.Line);
-      if (SeenCallee.insert(Key).second)
-        Callees.push_back(Ref);
-    }
+  for (const ReferenceRecord& Ref : ToRefs) {
+    std::string Key = Ref.FromId + "@" + Ref.File + ":" + std::to_string(Ref.Line);
+    if (SeenCaller.insert(Key).second)
+      Callers.push_back(Ref);
   }
+  for (const ReferenceRecord& Ref : FromRefs) {
+    std::string Key = Ref.ToId + "@" + Ref.File + ":" + std::to_string(Ref.Line);
+    if (SeenCallee.insert(Key).second)
+      Callees.push_back(Ref);
+  }
+
+  for (const ReferenceRecord& Ref : Callers)
+    Cache.watch(Ref.File);
+  for (const ReferenceRecord& Ref : Callees)
+    Cache.watch(Ref.File);
 
   llvm::json::Object Out;
   if (!Request.RequestId.empty())
     Out["request_id"] = Request.RequestId;
-  addCoverage(Out, Snap, Cache);
+  addCoverage(Out, Store, Snap, Cache);
   Out["targets"] = std::move(TargetJson);
   Out["callers_found"] = static_cast<int64_t>(Callers.size());
   Out["callees_found"] = static_cast<int64_t>(Callees.size());
 
   llvm::json::Array CallerJson;
   for (size_t I = 0; I < Callers.size() && I < Budget.Limit; ++I)
-    CallerJson.push_back(usageJson(Snap, Cache, Callers[I], true));
+    CallerJson.push_back(usageJson(Store, Cache, Callers[I], true));
   llvm::json::Array CalleeJson;
   for (size_t I = 0; I < Callees.size() && I < Budget.Limit; ++I)
-    CalleeJson.push_back(usageJson(Snap, Cache, Callees[I], false));
+    CalleeJson.push_back(usageJson(Store, Cache, Callees[I], false));
   Out["callers_shown"] = static_cast<int64_t>(CallerJson.size());
   Out["callees_shown"] = static_cast<int64_t>(CalleeJson.size());
   Out["callers"] = std::move(CallerJson);
@@ -332,21 +371,33 @@ llvm::json::Object queryContext(const Snapshot& Snap, QueryCache& Cache,
   return Out;
 }
 
-llvm::json::Object symbolView(const Snapshot& Snap, QueryCache& Cache, const std::string& SymbolId,
-                              llvm::StringRef Relation, const QueryBudget& Budget,
+llvm::json::Object symbolView(IndexStore& Store, const Snapshot& Snap, QueryCache& Cache,
+                              const std::string& SymbolId, llvm::StringRef Relation,
+                              const QueryBudget& Budget, const std::string& Config,
                               std::string& Error) {
-  const SymbolRecord* Sym = findSymbol(Snap, SymbolId);
-  if (!Sym) {
+  std::vector<SymbolRecord> Matches;
+  Store.findSymbolsByUrn(SymbolId, Config, Matches);
+  if (Matches.empty()) {
     Error = "unknown symbol id " + SymbolId;
     return {};
   }
+  if (Matches.size() > 1 && Config.empty()) {
+    Error = "symbol id is ambiguous across compile configurations; pass --config";
+    return {};
+  }
+  const SymbolRecord& Sym = Matches.front();
   Cache.refreshChangedFiles();
+  Cache.watch(Sym.File);
+  if (!Sym.DefFile.empty())
+    Cache.watch(Sym.DefFile);
   llvm::json::Object Out;
-  addCoverage(Out, Snap, Cache);
-  Out["symbol"] = symbolJson(*Sym);
-  std::string File = Sym->DefFile.empty() ? Sym->File : Sym->DefFile;
-  unsigned Begin = Sym->DefFile.empty() ? Sym->Line : Sym->DefLine;
-  unsigned End = Sym->DefFile.empty() ? Sym->EndLine : Sym->DefEndLine;
+  if (Relation == "inspect")
+    addCoverage(Out, Store, Snap, Cache);
+  Out["symbol"] = symbolJson(Sym);
+  std::string File = Sym.DefFile.empty() ? Sym.File : Sym.DefFile;
+  unsigned Begin = Sym.DefFile.empty() ? Sym.Line : Sym.DefLine;
+  unsigned End = Sym.DefFile.empty() ? Sym.EndLine : Sym.DefEndLine;
+  Cache.watch(File);
   if (Cache.unchanged(File))
     Out["source"] = rangeText(Cache.lines(File), Begin, End);
   else
@@ -355,22 +406,23 @@ llvm::json::Object symbolView(const Snapshot& Snap, QueryCache& Cache, const std
   if (Relation == "inspect")
     return Out;
 
+  std::vector<int64_t> Ids;
+  collectIds(Store, {Sym}, Ids);
   std::vector<ReferenceRecord> Hits;
-  for (const ReferenceRecord& Ref : Snap.References) {
-    if (Relation == "callers" && Ref.ToId == SymbolId &&
-        (Ref.Kind == "call" || Ref.Kind == "dynamic_call"))
-      Hits.push_back(Ref);
-    else if (Relation == "callees" && Ref.FromId == SymbolId &&
-             (Ref.Kind == "call" || Ref.Kind == "dynamic_call"))
-      Hits.push_back(Ref);
-    else if (Relation == "usages" && Ref.ToId == SymbolId)
-      Hits.push_back(Ref);
-  }
+  if (Relation == "callers")
+    Store.refsTo(Ids, {"call", "dynamic_call"}, Hits);
+  else if (Relation == "callees")
+    Store.refsFrom(Ids, {"call", "dynamic_call"}, Hits);
+  else if (Relation == "usages")
+    Store.refsTo(Ids, {}, Hits);
+  for (const ReferenceRecord& Ref : Hits)
+    Cache.watch(Ref.File);
+  addCoverage(Out, Store, Snap, Cache);
   Out["found"] = static_cast<int64_t>(Hits.size());
   llvm::json::Array Items;
   bool AsCaller = Relation != "callees";
   for (size_t I = 0; I < Hits.size() && I < Budget.Limit; ++I)
-    Items.push_back(usageJson(Snap, Cache, Hits[I], AsCaller));
+    Items.push_back(usageJson(Store, Cache, Hits[I], AsCaller));
   Out["shown"] = static_cast<int64_t>(Items.size());
   Out["truncated"] = Hits.size() > Items.size();
   Out[Relation == "usages" ? "usages" : std::string(Relation)] = std::move(Items);
@@ -474,8 +526,9 @@ std::vector<Hunk> parseDiff(const std::string& Diff) {
 
 } // namespace
 
-llvm::json::Object diffContext(const Snapshot& Snap, QueryCache& Cache, const std::string& Base,
-                               const QueryBudget& Budget, std::string& Error) {
+llvm::json::Object diffContext(IndexStore& Store, const Snapshot& Snap, QueryCache& Cache,
+                               const std::string& Base, const QueryBudget& Budget,
+                               std::string& Error) {
   Cache.refreshChangedFiles();
   std::string DiffArgsBase = Base;
   if (!DiffArgsBase.empty()) {
@@ -497,7 +550,7 @@ llvm::json::Object diffContext(const Snapshot& Snap, QueryCache& Cache, const st
     return {};
 
   llvm::json::Object Out;
-  addCoverage(Out, Snap, Cache);
+  addCoverage(Out, Store, Snap, Cache);
   Out["base"] = DiffArgsBase.empty() ? "HEAD" : DiffArgsBase;
   llvm::json::Array Changes;
   for (const Hunk& H : parseDiff(DiffText)) {
@@ -518,7 +571,7 @@ llvm::json::Object diffContext(const Snapshot& Snap, QueryCache& Cache, const st
     Req.EndLine = H.NewCount == 0 ? H.NewStart : H.NewStart + H.NewCount - 1;
     Req.IncludeSource = true;
     std::string QueryError;
-    llvm::json::Object Context = queryContext(Snap, Cache, Req, Budget, QueryError);
+    llvm::json::Object Context = queryContext(Store, Snap, Cache, Req, Budget, QueryError);
     if (!QueryError.empty()) {
       Item["parsed"] = false;
       Item["note"] = QueryError;

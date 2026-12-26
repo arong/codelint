@@ -127,7 +127,8 @@ jobs:
             clang-tidy-${LLVM_VERSION} \
             clang-${LLVM_VERSION} \
             clang-format-${LLVM_VERSION} \
-            libclang-${LLVM_VERSION}-dev
+            libclang-${LLVM_VERSION}-dev \
+            libsqlite3-dev
 
           ln -sf /usr/bin/FileCheck-21 /usr/bin/FileCheck || true
           ln -sf /usr/bin/clang-tidy-21 /usr/bin/clang-tidy || true

@@ -21,25 +21,25 @@ The trunk pre-release also publishes `cpp-review-context-Ubuntu22.04-LLVM15.tar.
 
 ```bash
 # Index the current sources. Git is not required.
-cpp-review-context scan -p build --snapshot build/review.json
+cpp-review-context scan -p build --snapshot build/review.db
 
 # Context for a file slice the reviewer is already reading.
-cpp-review-context query --snapshot build/review.json --file src/controller.cpp --lines 80:160
+cpp-review-context query --snapshot build/review.db --file src/controller.cpp --lines 80:160
 
-# Several slices, one snapshot load. One JSON object per input line.
-cpp-review-context query --snapshot build/review.json --batch -
+# Several slices, one snapshot open. One JSON object per input line.
+cpp-review-context query --snapshot build/review.db --batch -
 
-cpp-review-context inspect S12 --snapshot build/review.json
-cpp-review-context callers S12 --snapshot build/review.json --limit 5
-cpp-review-context callees S12 --snapshot build/review.json
-cpp-review-context usages S12 --snapshot build/review.json
+cpp-review-context inspect 'urn:codelint:cxx:Vehicle::getSpeed()' --snapshot build/review.db
+cpp-review-context callers 'urn:codelint:cxx:Vehicle::getSpeed()' --snapshot build/review.db --limit 5
+cpp-review-context callees 'urn:codelint:cxx:Vehicle::getSpeed()' --snapshot build/review.db
+cpp-review-context usages 'urn:codelint:cxx:Vehicle::getSpeed()' --snapshot build/review.db
 
 # Changed lines, plus callers outside the diff.
-cpp-review-context diff --snapshot build/review.json
-cpp-review-context diff --snapshot build/review.json --base origin/main
+cpp-review-context diff --snapshot build/review.db
+cpp-review-context diff --snapshot build/review.db --base origin/main
 ```
 
-`scan` writes the snapshot and prints counts and gaps. Query commands read that snapshot and do not rerun Clang. Short ids such as `S12` are valid only for that snapshot. Snapshot format 2 stores the effective compile configurations; an older snapshot must be rescanned.
+`scan` writes a SQLite snapshot and prints counts and gaps. Query commands read that snapshot and do not rerun Clang. Symbol ids are stable URNs such as `urn:codelint:cxx:Vehicle::getSpeed()`. The same URN can appear in more than one compile configuration; pass `--config` when `inspect`, `callers`, `callees`, or `usages` reports that the id is ambiguous. Snapshot format 3 stores the include graph and per-TU facts used by incremental `scan`. A later `scan` reindexes only translation units whose source, include closure, or compile command changed.
 
 ## Compile commands
 
@@ -48,6 +48,8 @@ cpp-review-context diff --snapshot build/review.json --base origin/main
 If a command does not already pass `-resource-dir`, `scan` adds the resource directory of the linked Clang. An explicit `-resource-dir` is left unchanged. A parse failure is recorded in `gaps` with the first diagnostic, including a missing header.
 
 A function declared in a header and defined in another file keeps both ranges. The definition range covers the function body, so a query on a line inside the body resolves that function. Two definitions that share a USR, such as `main` in separate sample programs, stay separate symbols.
+
+Public ids use `urn:codelint:<c|cxx>:...`. C++ names keep `::` qualification and parameter types, C names use the identifier plus parameter types, and internal-linkage or otherwise file-local symbols add the relative path. Macros use `urn:codelint:<lang>:macro:<file>:<name>`. Clang USR values stay inside the index as the merge key.
 
 ## Query result
 
@@ -60,7 +62,7 @@ A line-range query returns the symbols overlapping those lines, then direct call
   "complete": true,
   "targets": [
     {
-      "id": "S3",
+      "id": "urn:codelint:cxx:Vehicle::getSpeed()",
       "qualified_name": "Vehicle::getSpeed",
       "signature": "uint32_t Vehicle::getSpeed()",
       "file": "include/vehicle.h",
@@ -70,7 +72,7 @@ A line-range query returns the symbols overlapping those lines, then direct call
   "callers_found": 1,
   "callers": [
     {
-      "symbol_id": "S2",
+      "symbol_id": "urn:codelint:cxx:update(Vehicle&)",
       "qualified_name": "update",
       "file": "src/controller.cpp",
       "line": 3,
@@ -81,7 +83,7 @@ A line-range query returns the symbols overlapping those lines, then direct call
 }
 ```
 
-`--include-source` adds the definition text. `--limit` and `--max-bytes` cap how much comes back. `truncated` means more callers or callees exist than were shown. A batch query loads the snapshot once and reuses file fingerprints and source lines. `--limit` defaults to 8; raise it when counting every caller.
+`--include-source` adds the definition text. `--limit` and `--max-bytes` cap how much comes back. `truncated` means more callers or callees exist than were shown. A batch query opens the snapshot once and reuses file fingerprints and source lines. `--limit` defaults to 8; raise it when counting every caller. Query freshness hashes only the files involved in that result. Several query processes can read the same WAL database at once.
 
 ## Checking retrieval on libevent
 
@@ -97,7 +99,7 @@ bash tests/review/run_libevent_replay.sh
 
 Use `release-2.1.13-stable` (`79ddfb460847999b807cba76d04e73891f29c6ee`) and the original `compile_commands.json`. The script compares five APIs with direct calls recovered from LLVM IR, counting each API, file, and line once. A call written in an inline header stays on that header.
 
-On one macOS ARM64 build with LLVM 21, static libraries, and OpenSSL off, the original database had 61 source files and 84 compile commands. The scan reported no parse failures, wrote a 5.11 MiB snapshot, and matched 490 of 490 cross-file direct calls with no extra locations. `bufferevent.c:454` resolved `bufferevent_write` and `evbuffer_add`. `sample/hello-world.c:77` resolved that file's `main`. Scan took about 13 s. A single query median was about 96 ms, mostly snapshot load and file checks. Eighty batched queries took about 336 ms, about 4 ms each. These numbers describe retrieval on that build. They are not a measure of model review accuracy. Another platform should be compared with IR from its own build.
+On one macOS ARM64 build with LLVM 21, static libraries, and OpenSSL off, the original database had 61 source files and 84 compile commands. The scan reported no parse failures and matched 490 of 490 cross-file direct calls with no extra locations. `bufferevent.c:454` resolved `bufferevent_write` and `evbuffer_add`. `sample/hello-world.c:77` resolved that file's `main`. These retrieval checks still apply after the snapshot moved from JSON to SQLite. Another platform should be compared with IR from its own build.
 
 ## Limits
 

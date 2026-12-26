@@ -1,5 +1,8 @@
 #include "Scanner.h"
 
+#include "Store.h"
+#include "Urn.h"
+
 #ifndef CODELINT_LLVM_VERSION_MAJOR
 #define CODELINT_LLVM_VERSION_MAJOR 21
 #endif
@@ -19,14 +22,20 @@
 #include "clang/Index/IndexingAction.h"
 #include "clang/Index/IndexingOptions.h"
 #include "clang/Index/USRGeneration.h"
+#include "clang/Lex/PPCallbacks.h"
+#include "clang/Lex/Preprocessor.h"
 #include "clang/Tooling/CompilationDatabase.h"
 #include "clang/Tooling/Tooling.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/SHA256.h"
 
+#include "llvm/Support/raw_ostream.h"
+
 #include <algorithm>
+#include <cstdint>
 #include <map>
+#include <memory>
 #include <set>
 #include <sstream>
 
@@ -334,15 +343,11 @@ bool extentOf(clang::ASTContext& Ctx, const clang::Decl* D, const std::string& D
   return true;
 }
 
-struct DefSite {
-  unsigned Line = 0;
-  unsigned EndLine = 0;
-};
-
 struct PendingSymbol {
   SymbolRecord Record;
   std::map<std::string, DefSite> Defs;
   std::set<std::string> SeenDecl;
+  bool NeedsFileScope = false;
 };
 
 struct PendingRef {
@@ -354,6 +359,7 @@ struct PendingRef {
   unsigned Line = 0;
   unsigned Column = 0;
   std::string Config;
+  int64_t TuId = 0;
 };
 
 class ErrorCounter : public clang::DiagnosticConsumer {
@@ -379,6 +385,16 @@ public:
   Collector(std::string Root, std::string Config, std::string TuFile, std::string Directory)
       : Root(std::move(Root)), Config(std::move(Config)), TuFile(std::move(TuFile)),
         Directory(std::move(Directory)) {
+    Includes.insert(TuFile);
+  }
+
+  void addInclude(const std::string& Path) {
+    if (Path.empty())
+      return;
+    std::string Rel = relativePath(Root, resolvePath(Path));
+    if (Rel.empty() || Rel == ".")
+      return;
+    Includes.insert(Rel);
   }
 
   std::string resolvePath(const std::string& Path) const {
@@ -395,6 +411,7 @@ public:
 
   void initialize(clang::ASTContext& Ctx) override {
     Context = &Ctx;
+    LangCxx = Ctx.getLangOpts().CPlusPlus;
   }
 
   bool handleDeclOccurrence(const clang::Decl* D, clang::index::SymbolRoleSet Roles,
@@ -430,6 +447,8 @@ public:
         Slot.Record.QualifiedName = ND->getQualifiedNameAsString();
       }
       Slot.Record.Signature = signatureOf(D);
+      Slot.Record.Id = urnForDecl(D, *Context, Root, Path);
+      Slot.NeedsFileScope = urnHasFileScope(Slot.Record.Id);
     }
 
     const bool IsDecl =
@@ -532,6 +551,8 @@ public:
       Slot.Record.Name = std::string(Name->getName());
       Slot.Record.QualifiedName = Slot.Record.Name;
       Slot.Record.Signature = Slot.Record.Name;
+      Slot.Record.Id = urnForMacro(LangCxx, relativePath(Root, Path), Slot.Record.Name);
+      Slot.NeedsFileScope = true;
     }
     const bool IsDef =
         (Roles & static_cast<clang::index::SymbolRoleSet>(clang::index::SymbolRole::Definition)) !=
@@ -567,9 +588,66 @@ public:
   std::string TuFile;
   std::string Directory;
   clang::ASTContext* Context = nullptr;
+  bool LangCxx = false;
   std::map<std::string, PendingSymbol> Symbols;
   std::vector<PendingRef> References;
   std::set<std::string> Files;
+  std::set<std::string> Includes;
+};
+
+class IncludeCallbacks : public clang::PPCallbacks {
+public:
+  explicit IncludeCallbacks(Collector* Data) : Data(Data) {
+  }
+
+#if CODELINT_LLVM_VERSION_MAJOR >= 19
+  void InclusionDirective(clang::SourceLocation, const clang::Token&, llvm::StringRef, bool,
+                          clang::CharSourceRange, clang::OptionalFileEntryRef File, llvm::StringRef,
+                          llvm::StringRef, const clang::Module*, bool,
+                          clang::SrcMgr::CharacteristicKind FileType) override {
+    if (!File || FileType == clang::SrcMgr::C_System || FileType == clang::SrcMgr::C_ExternCSystem)
+      return;
+    Data->addInclude(std::string(File->getName()));
+  }
+#elif CODELINT_LLVM_VERSION_MAJOR >= 16
+  void InclusionDirective(clang::SourceLocation, const clang::Token&, llvm::StringRef, bool,
+                          clang::CharSourceRange, clang::OptionalFileEntryRef File, llvm::StringRef,
+                          llvm::StringRef, const clang::Module*,
+                          clang::SrcMgr::CharacteristicKind FileType) override {
+    if (!File || FileType == clang::SrcMgr::C_System || FileType == clang::SrcMgr::C_ExternCSystem)
+      return;
+    Data->addInclude(std::string(File->getName()));
+  }
+#else
+  void InclusionDirective(clang::SourceLocation, const clang::Token&, llvm::StringRef, bool,
+                          clang::CharSourceRange, const clang::FileEntry* File, llvm::StringRef,
+                          llvm::StringRef, const clang::Module*,
+                          clang::SrcMgr::CharacteristicKind FileType) override {
+    if (!File || FileType == clang::SrcMgr::C_System || FileType == clang::SrcMgr::C_ExternCSystem)
+      return;
+    Data->addInclude(std::string(File->getName()));
+  }
+#endif
+
+private:
+  Collector* Data;
+};
+
+class ReviewIndexAction : public clang::WrapperFrontendAction {
+public:
+  ReviewIndexAction(std::unique_ptr<clang::FrontendAction> Inner, std::shared_ptr<Collector> Data)
+      : clang::WrapperFrontendAction(std::move(Inner)), Data(std::move(Data)) {
+  }
+
+  bool BeginSourceFileAction(clang::CompilerInstance& CI) override {
+    if (!clang::WrapperFrontendAction::BeginSourceFileAction(CI))
+      return false;
+    CI.getPreprocessor().addPPCallbacks(std::make_unique<IncludeCallbacks>(Data.get()));
+    return true;
+  }
+
+private:
+  std::shared_ptr<Collector> Data;
 };
 
 void mergeSymbol(PendingSymbol& Existing, const PendingSymbol& Incoming) {
@@ -577,6 +655,9 @@ void mergeSymbol(PendingSymbol& Existing, const PendingSymbol& Incoming) {
     Existing = Incoming;
     return;
   }
+  if (Existing.Record.Id.empty())
+    Existing.Record.Id = Incoming.Record.Id;
+  Existing.NeedsFileScope = Existing.NeedsFileScope || Incoming.NeedsFileScope;
   const SymbolRecord& In = Incoming.Record;
   SymbolRecord& Out = Existing.Record;
   for (const auto& Item : Incoming.Defs) {
@@ -659,90 +740,134 @@ std::string symbolKey(const std::string& Config, const std::string& Usr,
   return Config + "\n" + Usr + "\n" + DefFile;
 }
 
-} // namespace
-
-bool scanProject(const std::string& CompileDbDir, const std::string& Root, Snapshot& Snap,
-                 std::string& Error) {
-  std::string DbError;
-  std::unique_ptr<clang::tooling::CompilationDatabase> Db =
-      clang::tooling::CompilationDatabase::loadFromDirectory(CompileDbDir, DbError);
-  if (!Db) {
-    Error = "compile_commands.json not found in " + CompileDbDir +
-            ". Generate it with CMAKE_EXPORT_COMPILE_COMMANDS=ON. " + DbError;
-    return false;
+std::string commandFingerprint(const clang::tooling::CompileCommand& Cmd) {
+  std::string Joined = normalizePath("", Cmd.Directory);
+  Joined.push_back('\x1f');
+  Joined += Cmd.Filename;
+  for (const std::string& Arg : Cmd.CommandLine) {
+    Joined.push_back('\x1f');
+    Joined += Arg;
   }
+  return hashText(Joined);
+}
 
-  std::vector<std::string> Sources = Db->getAllFiles();
-  if (Sources.empty()) {
-    Error = "compilation database in " + CompileDbDir + " lists no source files";
-    return false;
+std::string unitKey(const std::string& File, const std::string& Config,
+                    const std::string& Fingerprint) {
+  return File + "\n" + Config + "\n" + Fingerprint;
+}
+
+TuFact factFromCollector(const Collector& Collected, const CompileUnitRecord& Unit,
+                         const std::vector<GapRecord>& Gaps) {
+  TuFact Fact;
+  Fact.Unit = Unit;
+  for (const std::string& Inc : Collected.Includes) {
+    if (!Inc.empty() && Inc != ".")
+      Fact.Includes.push_back(Inc);
   }
+  for (const auto& Item : Collected.Symbols) {
+    TuSymbolFact Sym;
+    Sym.Usr = Item.second.Record.Usr;
+    Sym.Config = Item.second.Record.Config;
+    Sym.Urn = Item.second.Record.Id;
+    Sym.Name = Item.second.Record.Name;
+    Sym.QualifiedName = Item.second.Record.QualifiedName;
+    Sym.Kind = Item.second.Record.Kind;
+    Sym.Signature = Item.second.Record.Signature;
+    Sym.File = Item.second.Record.File;
+    Sym.Line = Item.second.Record.Line;
+    Sym.EndLine = Item.second.Record.EndLine;
+    Sym.DefFile = Item.second.Record.DefFile;
+    Sym.DefLine = Item.second.Record.DefLine;
+    Sym.DefEndLine = Item.second.Record.DefEndLine;
+    Sym.Defs = Item.second.Defs;
+    Fact.Symbols.push_back(std::move(Sym));
+  }
+  for (const PendingRef& Ref : Collected.References) {
+    TuRefFact Out;
+    Out.FromUsr = Ref.FromUsr;
+    Out.ToUsr = Ref.ToUsr;
+    Out.Kind = Ref.Kind;
+    Out.File = Ref.File;
+    Out.TuFile = Ref.TuFile;
+    Out.Line = Ref.Line;
+    Out.Column = Ref.Column;
+    Out.Config = Ref.Config;
+    Fact.Refs.push_back(std::move(Out));
+  }
+  Fact.Gaps = Gaps;
+  for (GapRecord& Gap : Fact.Gaps)
+    Gap.TuId = Unit.Id;
+  return Fact;
+}
 
-  Snap = Snapshot{};
-  Snap.Root = Root;
-  Snap.CompileDb = CompileDbDir;
+PendingSymbol pendingFromFact(const TuSymbolFact& Sym) {
+  PendingSymbol Slot;
+  Slot.Record.Id = Sym.Urn;
+  Slot.Record.Usr = Sym.Usr;
+  Slot.Record.Config = Sym.Config;
+  Slot.Record.Name = Sym.Name;
+  Slot.Record.QualifiedName = Sym.QualifiedName;
+  Slot.Record.Kind = Sym.Kind;
+  Slot.Record.Signature = Sym.Signature;
+  Slot.Record.File = Sym.File;
+  Slot.Record.Line = Sym.Line;
+  Slot.Record.EndLine = Sym.EndLine;
+  Slot.Record.DefFile = Sym.DefFile;
+  Slot.Record.DefLine = Sym.DefLine;
+  Slot.Record.DefEndLine = Sym.DefEndLine;
+  Slot.Defs = Sym.Defs;
+  Slot.NeedsFileScope = urnHasFileScope(Sym.Urn);
+  return Slot;
+}
 
+bool mergeFacts(const std::vector<TuFact>& Facts, const std::string& Root, Snapshot& Snap,
+                std::string& Error) {
   std::map<std::string, PendingSymbol> Merged;
   std::vector<PendingRef> AllRefs;
   std::set<std::string> AllFiles;
   std::set<std::string> Configs;
   std::map<std::string, std::set<std::string>> DefFiles;
+  Snap.Symbols.clear();
+  Snap.References.clear();
+  Snap.Files.clear();
+  Snap.Gaps.clear();
+  Snap.TranslationUnits = static_cast<unsigned>(Facts.size());
+  Snap.TranslationUnitsFailed = 0;
 
-  for (const std::string& Source : Sources) {
-    std::vector<clang::tooling::CompileCommand> Commands = Db->getCompileCommands(Source);
-    if (Commands.empty()) {
-      Snap.TranslationUnits++;
-      Snap.TranslationUnitsFailed++;
-      Snap.Gaps.push_back({"missing_command", relativePath(Root, Source),
-                           "no compile command for this translation unit"});
-      continue;
+  for (const TuFact& Fact : Facts) {
+    Configs.insert(Fact.Unit.Config);
+    if (!Fact.Unit.File.empty() && Fact.Unit.File != ".")
+      AllFiles.insert(absolutePath(Root, Fact.Unit.File));
+    for (const std::string& Inc : Fact.Includes) {
+      if (!Inc.empty() && Inc != ".")
+        AllFiles.insert(absolutePath(Root, Inc));
     }
-    for (clang::tooling::CompileCommand Command : Commands) {
-      Snap.TranslationUnits++;
-      injectResourceDir(Command);
-      const std::string Config = configKey(Command);
-      Configs.insert(Config);
-      Command.Filename = absoluteCompileFile(Command, Source, Root);
-      const std::string TuFile = relativePath(Root, Command.Filename);
-      auto CollectorPtr = std::make_shared<Collector>(Root, Config, TuFile, Command.Directory);
-      SingleCommandDatabase One(Command);
-      clang::tooling::ClangTool Tool(One, {Command.Filename});
-      ErrorCounter Diagnostics;
-      Tool.setDiagnosticConsumer(&Diagnostics);
-
-      class ActionFactory : public clang::tooling::FrontendActionFactory {
-      public:
-        explicit ActionFactory(std::shared_ptr<Collector> Data) : Data(std::move(Data)) {
-        }
-        std::unique_ptr<clang::FrontendAction> create() override {
-          clang::index::IndexingOptions Opts;
-          Opts.SystemSymbolFilter = clang::index::IndexingOptions::SystemSymbolFilterKind::None;
-          Opts.IndexFunctionLocals = false;
-          Opts.IndexMacros = true;
-          return clang::index::createIndexingAction(Data, Opts);
-        }
-        std::shared_ptr<Collector> Data;
-      };
-
-      ActionFactory Factory(CollectorPtr);
-      int Rc = Tool.run(&Factory);
-      if (Rc != 0 || Diagnostics.Errors != 0) {
-        Snap.TranslationUnitsFailed++;
-        std::string Message =
-            "translation unit did not parse cleanly; references may be incomplete";
-        if (!Diagnostics.FirstError.empty())
-          Message += ": " + Diagnostics.FirstError;
-        Snap.Gaps.push_back({"parse_failed", TuFile, Message});
-      }
-      for (auto& Item : CollectorPtr->Symbols) {
-        mergeSymbol(Merged[Item.first], Item.second);
-        for (const auto& Def : Item.second.Defs)
-          DefFiles[Item.first].insert(Def.first);
-      }
-      AllRefs.insert(AllRefs.end(), CollectorPtr->References.begin(),
-                     CollectorPtr->References.end());
-      AllFiles.insert(CollectorPtr->Files.begin(), CollectorPtr->Files.end());
-      AllFiles.insert(Source);
+    bool Failed = false;
+    for (const GapRecord& Gap : Fact.Gaps) {
+      Snap.Gaps.push_back(Gap);
+      if (Gap.Kind == "parse_failed" || Gap.Kind == "missing_command")
+        Failed = true;
+    }
+    if (Failed)
+      Snap.TranslationUnitsFailed++;
+    for (const TuSymbolFact& Sym : Fact.Symbols) {
+      const std::string Key = Sym.Config + "\n" + Sym.Usr;
+      mergeSymbol(Merged[Key], pendingFromFact(Sym));
+      for (const auto& Def : Sym.Defs)
+        DefFiles[Key].insert(Def.first);
+    }
+    for (const TuRefFact& Ref : Fact.Refs) {
+      PendingRef Out;
+      Out.FromUsr = Ref.FromUsr;
+      Out.ToUsr = Ref.ToUsr;
+      Out.Kind = Ref.Kind;
+      Out.File = Ref.File;
+      Out.TuFile = Ref.TuFile;
+      Out.Line = Ref.Line;
+      Out.Column = Ref.Column;
+      Out.Config = Ref.Config;
+      Out.TuId = Fact.Unit.Id;
+      AllRefs.push_back(std::move(Out));
     }
   }
 
@@ -763,13 +888,12 @@ bool scanProject(const std::string& CompileDbDir, const std::string& Root, Snaps
       Copy.Record.DefFile = DefFile;
       Copy.Record.DefLine = Site->second.Line;
       Copy.Record.DefEndLine = Site->second.EndLine;
-      // A shared header declaration stays on every split definition. A
-      // definition-only symbol keeps the defining file as its source range.
       if (Copy.Record.File.empty() || Item.second.Defs.count(Copy.Record.File)) {
         Copy.Record.File = DefFile;
         Copy.Record.Line = Site->second.Line;
         Copy.Record.EndLine = Site->second.EndLine;
       }
+      Copy.Record.Id = withFileScope(Copy.Record.Id, DefFile);
       Split[symbolKey(Copy.Record.Config, Copy.Record.Usr, DefFile)] = Copy;
     }
   }
@@ -780,33 +904,64 @@ bool scanProject(const std::string& CompileDbDir, const std::string& Root, Snaps
       continue;
     if (!Item.second.Defs.empty() && Item.second.Record.DefLine == 0)
       continue;
+    if (Item.second.NeedsFileScope && !urnHasFileScope(Item.second.Record.Id)) {
+      const std::string& Scope =
+          Item.second.Record.DefFile.empty() ? Item.second.Record.File : Item.second.Record.DefFile;
+      Item.second.Record.Id = withFileScope(Item.second.Record.Id, Scope);
+    }
+    if (Item.second.Record.Id.empty()) {
+      Error = "symbol is missing a URN";
+      return false;
+    }
     Ordered.push_back(Item.second.Record);
+  }
+  std::map<std::string, std::vector<size_t>> ByUrn;
+  for (size_t I = 0; I < Ordered.size(); ++I)
+    ByUrn[Ordered[I].Config + "\n" + Ordered[I].Id].push_back(I);
+  for (auto& Item : ByUrn) {
+    if (Item.second.size() <= 1)
+      continue;
+    for (size_t I : Item.second) {
+      const std::string& Scope = Ordered[I].DefFile.empty() ? Ordered[I].File : Ordered[I].DefFile;
+      Ordered[I].Id = withFileScope(Ordered[I].Id, Scope);
+    }
+  }
+  ByUrn.clear();
+  for (size_t I = 0; I < Ordered.size(); ++I)
+    ByUrn[Ordered[I].Config + "\n" + Ordered[I].Id].push_back(I);
+  for (auto& Item : ByUrn) {
+    if (Item.second.size() <= 1)
+      continue;
+    for (size_t I : Item.second) {
+      unsigned Line = Ordered[I].DefLine ? Ordered[I].DefLine : Ordered[I].Line;
+      Ordered[I].Id += ":" + Ordered[I].Kind + ":" + std::to_string(Line);
+    }
+  }
+  ByUrn.clear();
+  for (size_t I = 0; I < Ordered.size(); ++I)
+    ByUrn[Ordered[I].Config + "\n" + Ordered[I].Id].push_back(I);
+  for (auto& Item : ByUrn) {
+    if (Item.second.size() <= 1)
+      continue;
+    for (size_t I : Item.second)
+      Ordered[I].Id += ":" + hashText(Ordered[I].Usr).substr(0, 8);
   }
   std::sort(Ordered.begin(), Ordered.end(), [](const SymbolRecord& A, const SymbolRecord& B) {
     if (A.Config != B.Config)
       return A.Config < B.Config;
-    const std::string& AF = A.DefFile.empty() ? A.File : A.DefFile;
-    const std::string& BF = B.DefFile.empty() ? B.File : B.DefFile;
-    if (AF != BF)
-      return AF < BF;
-    unsigned AL = A.DefFile.empty() ? A.Line : A.DefLine;
-    unsigned BL = B.DefFile.empty() ? B.Line : B.DefLine;
-    if (AL != BL)
-      return AL < BL;
-    if (A.QualifiedName != B.QualifiedName)
-      return A.QualifiedName < B.QualifiedName;
+    if (A.Id != B.Id)
+      return A.Id < B.Id;
     return A.Usr < B.Usr;
   });
   std::map<std::string, std::string> IdByKey;
   std::map<std::string, std::vector<std::string>> IdsByUsr;
-  for (size_t I = 0; I < Ordered.size(); ++I) {
-    Ordered[I].Id = "S" + std::to_string(I + 1);
-    const std::string Base = Ordered[I].Config + "\n" + Ordered[I].Usr;
+  for (const SymbolRecord& Sym : Ordered) {
+    const std::string Base = Sym.Config + "\n" + Sym.Usr;
     if (Ambiguous.count(Base))
-      IdByKey[symbolKey(Ordered[I].Config, Ordered[I].Usr, Ordered[I].DefFile)] = Ordered[I].Id;
+      IdByKey[symbolKey(Sym.Config, Sym.Usr, Sym.DefFile)] = Sym.Id;
     else
-      IdByKey[Base] = Ordered[I].Id;
-    IdsByUsr[Base].push_back(Ordered[I].Id);
+      IdByKey[Base] = Sym.Id;
+    IdsByUsr[Base].push_back(Sym.Id);
   }
   Snap.Symbols = std::move(Ordered);
   auto Functions = buildFunctionIndex(Snap.Symbols);
@@ -844,7 +999,8 @@ bool scanProject(const std::string& CompileDbDir, const std::string& Root, Snaps
         FromId = Owner->Id;
     }
     std::string Dedup = FromId + "|" + ToId + "|" + Ref.Kind + "|" + Ref.File + "|" +
-                        std::to_string(Ref.Line) + "|" + std::to_string(Ref.Column);
+                        std::to_string(Ref.Line) + "|" + std::to_string(Ref.Column) + "|" +
+                        Ref.Config;
     if (!SeenRef.insert(Dedup).second)
       continue;
     ReferenceRecord Out;
@@ -855,12 +1011,15 @@ bool scanProject(const std::string& CompileDbDir, const std::string& Root, Snaps
     Out.Line = Ref.Line;
     Out.Column = Ref.Column;
     Out.Config = Ref.Config;
+    Out.TuId = Ref.TuId;
     Snap.References.push_back(std::move(Out));
   }
 
   for (const std::string& Abs : AllFiles) {
     FileRecord File;
     File.Path = relativePath(Root, Abs);
+    if (File.Path.empty() || File.Path == "." || llvm::sys::fs::is_directory(Abs))
+      continue;
     File.Sha256 = sha256File(Abs);
     File.Indexed = !File.Sha256.empty();
     if (!File.Indexed) {
@@ -887,6 +1046,246 @@ bool scanProject(const std::string& CompileDbDir, const std::string& Root, Snaps
   for (const FileRecord& File : Snap.Files)
     Identity += File.Path + ":" + File.Sha256 + "\n";
   Snap.SnapshotId = hashText(Identity).substr(0, 16);
+  Snap.FilesIndexed = static_cast<unsigned>(Snap.Files.size());
+  Snap.SymbolCount = static_cast<unsigned>(Snap.Symbols.size());
+  return true;
+}
+
+} // namespace
+
+bool scanProject(const std::string& CompileDbDir, const std::string& Root,
+                 const std::string& SnapshotPath, Snapshot& Snap, std::string& Error) {
+  std::string DbError;
+  std::unique_ptr<clang::tooling::CompilationDatabase> Db =
+      clang::tooling::CompilationDatabase::loadFromDirectory(CompileDbDir, DbError);
+  if (!Db) {
+    Error = "compile_commands.json not found in " + CompileDbDir +
+            ". Generate it with CMAKE_EXPORT_COMPILE_COMMANDS=ON. " + DbError;
+    return false;
+  }
+
+  std::vector<std::string> Sources = Db->getAllFiles();
+  if (Sources.empty()) {
+    Error = "compilation database in " + CompileDbDir + " lists no source files";
+    return false;
+  }
+
+  struct PlannedTu {
+    clang::tooling::CompileCommand Command;
+    std::string Source;
+    std::string File;
+    std::string Config;
+    std::string Fingerprint;
+    bool Missing = false;
+  };
+  std::vector<PlannedTu> Planned;
+  for (const std::string& Source : Sources) {
+    std::vector<clang::tooling::CompileCommand> Commands = Db->getCompileCommands(Source);
+    if (Commands.empty()) {
+      PlannedTu Item;
+      Item.Source = Source;
+      Item.File = relativePath(Root, Source);
+      Item.Missing = true;
+      Item.Fingerprint = "missing";
+      Planned.push_back(std::move(Item));
+      continue;
+    }
+    for (clang::tooling::CompileCommand Command : Commands) {
+      injectResourceDir(Command);
+      PlannedTu Item;
+      Item.Command = Command;
+      Item.Source = Source;
+      Item.Command.Filename = absoluteCompileFile(Command, Source, Root);
+      Item.File = relativePath(Root, Item.Command.Filename);
+      Item.Config = configKey(Command);
+      Item.Fingerprint = commandFingerprint(Item.Command);
+      Planned.push_back(std::move(Item));
+    }
+  }
+
+  IndexStore Store;
+  const bool Exists = llvm::sys::fs::exists(SnapshotPath);
+  if (!Store.openWrite(SnapshotPath, /*Create=*/true, Error))
+    return false;
+
+  Snapshot ExistingMeta;
+  bool Incremental = false;
+  if (Exists && Store.hasSchema()) {
+    std::string MetaError;
+    if (Store.readMeta(ExistingMeta, MetaError) && ExistingMeta.Root == Root &&
+        ExistingMeta.CompileDb == CompileDbDir && ExistingMeta.Format == kSnapshotFormat)
+      Incremental = true;
+  }
+  if (!Incremental) {
+    if (!Store.resetSchema(Error))
+      return false;
+  }
+
+  std::map<std::string, CompileUnitRecord> ExistingUnits;
+  std::map<int64_t, std::vector<std::string>> ExistingIncludes;
+  std::map<std::string, FileRecord> ExistingFiles;
+  if (Incremental) {
+    std::vector<CompileUnitRecord> Units;
+    std::vector<FileRecord> Files;
+    std::vector<std::pair<int64_t, std::string>> Includes;
+    if (!Store.loadCompileUnits(Units, Error) || !Store.loadFiles(Files, Error) ||
+        !Store.loadAllIncludes(Includes, Error))
+      return false;
+    for (const CompileUnitRecord& Unit : Units)
+      ExistingUnits[unitKey(Unit.File, Unit.Config, Unit.CommandFingerprint)] = Unit;
+    for (const FileRecord& File : Files)
+      ExistingFiles[File.Path] = File;
+    for (const auto& Row : Includes)
+      ExistingIncludes[Row.first].push_back(Row.second);
+  }
+
+  std::map<std::string, std::string> CurrentHashes;
+  auto currentHash = [&](const std::string& Rel) -> std::string {
+    auto It = CurrentHashes.find(Rel);
+    if (It != CurrentHashes.end())
+      return It->second;
+    std::string Hash = sha256File(absolutePath(Root, Rel));
+    CurrentHashes[Rel] = Hash;
+    return Hash;
+  };
+  auto fileChanged = [&](const std::string& Rel) {
+    std::string Now = currentHash(Rel);
+    auto It = ExistingFiles.find(Rel);
+    if (It == ExistingFiles.end())
+      return Now.empty() ? false : true;
+    return Now.empty() || Now != It->second.Sha256;
+  };
+
+  std::set<std::string> LiveKeys;
+  std::vector<size_t> Dirty;
+  for (size_t I = 0; I < Planned.size(); ++I) {
+    const PlannedTu& Item = Planned[I];
+    const std::string Key = unitKey(Item.File, Item.Config, Item.Fingerprint);
+    LiveKeys.insert(Key);
+    if (!Incremental) {
+      Dirty.push_back(I);
+      continue;
+    }
+    auto Found = ExistingUnits.find(Key);
+    if (Found == ExistingUnits.end() || fileChanged(Item.File)) {
+      Dirty.push_back(I);
+      continue;
+    }
+    bool DirtyTu = false;
+    for (const std::string& Inc : ExistingIncludes[Found->second.Id]) {
+      if (fileChanged(Inc)) {
+        DirtyTu = true;
+        break;
+      }
+    }
+    if (DirtyTu)
+      Dirty.push_back(I);
+  }
+
+  if (!Store.begin(Error))
+    return false;
+
+  if (Incremental) {
+    for (const auto& Item : ExistingUnits) {
+      if (!LiveKeys.count(Item.first)) {
+        if (!Store.deleteTu(Item.second.Id, Error)) {
+          Store.rollback();
+          return false;
+        }
+      }
+    }
+  }
+
+  std::set<size_t> DirtySet(Dirty.begin(), Dirty.end());
+  for (size_t I : Dirty) {
+    PlannedTu& Item = Planned[I];
+    CompileUnitRecord Unit;
+    const std::string Key = unitKey(Item.File, Item.Config, Item.Fingerprint);
+    if (Incremental) {
+      auto Found = ExistingUnits.find(Key);
+      if (Found != ExistingUnits.end())
+        Unit.Id = Found->second.Id;
+    }
+    Unit.File = Item.File;
+    Unit.Config = Item.Config;
+    Unit.CommandFingerprint = Item.Fingerprint;
+
+    TuFact Fact;
+    if (Item.Missing) {
+      Fact.Unit = Unit;
+      Fact.Includes.push_back(Item.File);
+      Fact.Gaps.push_back(
+          {"missing_command", Item.File, "no compile command for this translation unit"});
+    } else {
+      auto CollectorPtr =
+          std::make_shared<Collector>(Root, Item.Config, Item.File, Item.Command.Directory);
+      SingleCommandDatabase One(Item.Command);
+      clang::tooling::ClangTool Tool(One, {Item.Command.Filename});
+      ErrorCounter Diagnostics;
+      Tool.setDiagnosticConsumer(&Diagnostics);
+
+      class ActionFactory : public clang::tooling::FrontendActionFactory {
+      public:
+        explicit ActionFactory(std::shared_ptr<Collector> Data) : Data(std::move(Data)) {
+        }
+        std::unique_ptr<clang::FrontendAction> create() override {
+          clang::index::IndexingOptions Opts;
+          Opts.SystemSymbolFilter = clang::index::IndexingOptions::SystemSymbolFilterKind::None;
+          Opts.IndexFunctionLocals = false;
+          Opts.IndexMacros = true;
+          return std::make_unique<ReviewIndexAction>(clang::index::createIndexingAction(Data, Opts),
+                                                     Data);
+        }
+        std::shared_ptr<Collector> Data;
+      };
+
+      ActionFactory Factory(CollectorPtr);
+      int Rc = Tool.run(&Factory);
+      std::vector<GapRecord> Gaps;
+      if (Rc != 0 || Diagnostics.Errors != 0) {
+        std::string Message =
+            "translation unit did not parse cleanly; references may be incomplete";
+        if (!Diagnostics.FirstError.empty())
+          Message += ": " + Diagnostics.FirstError;
+        Gaps.push_back({"parse_failed", Item.File, Message});
+      }
+      CollectorPtr->Includes.insert(Item.File);
+      for (const std::string& Abs : CollectorPtr->Files)
+        CollectorPtr->Includes.insert(relativePath(Root, Abs));
+      Fact = factFromCollector(*CollectorPtr, Unit, Gaps);
+    }
+    if (!Store.replaceTu(Fact, Error)) {
+      Store.rollback();
+      return false;
+    }
+  }
+
+  std::vector<TuFact> Facts;
+  if (!Store.loadTuFacts(Facts, Error)) {
+    Store.rollback();
+    return false;
+  }
+  Snap = Snapshot{};
+  Snap.Root = Root;
+  Snap.CompileDb = CompileDbDir;
+  if (!mergeFacts(Facts, Root, Snap, Error)) {
+    Store.rollback();
+    return false;
+  }
+  for (const FileRecord& File : Snap.Files) {
+    if (!Store.upsertFile(File, Error)) {
+      Store.rollback();
+      return false;
+    }
+  }
+  if (!Store.writeMerged(Snap, Error) || !Store.writeGaps(Snap.Gaps, Error) ||
+      !Store.commit(Error)) {
+    Store.rollback();
+    return false;
+  }
+
+  llvm::errs() << "reindexed " << Dirty.size() << " of " << Planned.size()
+               << " translation units\n";
   return true;
 }
 

@@ -131,10 +131,11 @@ LLVM: ${LLVM_VERSION}
 - ${DISTRO_ID} ${DISTRO_VERSION} (${ARCH})
 - LLVM ${LLVM_VERSION} runtime libraries used by this binary
 - Clang ${LLVM_VERSION} builtin headers
+- SQLite 3 runtime library
 
 Install LLVM ${LLVM_VERSION} on ${DISTRO_ID} ${DISTRO_VERSION}:
 \`\`\`bash
-apt-get install clang-${LLVM_VERSION} llvm-${LLVM_VERSION} libclang-cpp${LLVM_VERSION}
+apt-get install clang-${LLVM_VERSION} llvm-${LLVM_VERSION} libclang-cpp${LLVM_VERSION} libsqlite3-0
 \`\`\`
 
 \`scan\` injects the Clang resource directory recorded at build time${RESOURCE_DIR:+ (\`${RESOURCE_DIR}\`)}. That directory must exist on the machine that runs the binary. Installing \`clang-${LLVM_VERSION}\` from the same Ubuntu release provides it.
@@ -145,8 +146,8 @@ apt-get install clang-${LLVM_VERSION} llvm-${LLVM_VERSION} libclang-cpp${LLVM_VE
 tar -xzf ${PACKAGE_NAME}.tar.gz
 cd ${PACKAGE_NAME}
 
-./cpp-review-context scan -p build --snapshot build/review.json
-./cpp-review-context query --snapshot build/review.json --file src/controller.cpp --lines 80:160
+./cpp-review-context scan -p build --snapshot build/review.db
+./cpp-review-context query --snapshot build/review.db --file src/controller.cpp --lines 80:160
 \`\`\`
 
 The project needs a \`compile_commands.json\`. See the repository docs for query, callers, and diff.

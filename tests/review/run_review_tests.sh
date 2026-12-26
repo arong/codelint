@@ -128,12 +128,12 @@ void update(Vehicle& vehicle) {
 EOF
 export SDK_FLAG
 write_db "$PROJ" "$CXX" "-std=c++17" src/vehicle.cpp src/controller.cpp
-"$TOOL" scan -p "$PROJ/build" --snapshot "$PROJ/build/review.json" --root "$PROJ" > "$PROJ/scan.json"
+"$TOOL" scan -p "$PROJ/build" --snapshot "$PROJ/build/review.db" --root "$PROJ" > "$PROJ/scan.json"
 
 python3 - "$PROJ" "$TOOL" << 'PY'
 import json, subprocess, sys
 proj, tool = sys.argv[1], sys.argv[2]
-snap = proj + "/build/review.json"
+snap = proj + "/build/review.db"
 scan = json.load(open(proj + "/scan.json"))
 assert scan["translation_units_failed"] == 0, scan
 assert scan["symbols"] >= 4, scan
@@ -178,11 +178,11 @@ PY
 
 # stale snapshot
 printf '\n// changed\n' >> "$PROJ/src/controller.cpp"
-STALE="$("$TOOL" query --snapshot "$PROJ/build/review.json" --file src/controller.cpp --lines 2:5 --include-source)"
+STALE="$("$TOOL" query --snapshot "$PROJ/build/review.db" --file src/controller.cpp --lines 2:5 --include-source)"
 python3 -c 'import json,sys; data=json.loads(sys.argv[1]); assert data["stale"] is True; assert data["complete"] is False; assert all(item.get("source","") == "" for item in data["targets"]); assert all("// changed" not in item.get("snippet","") for item in data.get("callers",[])+data.get("callees",[]))' "$STALE"
 
 # missing database
-if "$TOOL" scan -p "$WORKDIR/missing" --snapshot "$WORKDIR/x.json" >/dev/null 2>"$WORKDIR/missing.err"; then
+if "$TOOL" scan -p "$WORKDIR/missing" --snapshot "$WORKDIR/x.db" >/dev/null 2>"$WORKDIR/missing.err"; then
   echo "FAIL missing compile db should fail" >&2
   fail=1
 else
@@ -190,12 +190,12 @@ else
 fi
 
 # corrupt snapshot
-echo 'not-json' > "$WORKDIR/bad.json"
-if "$TOOL" query --snapshot "$WORKDIR/bad.json" --file src/a.cpp >/dev/null 2>"$WORKDIR/bad.err"; then
+echo 'not-a-database' > "$WORKDIR/bad.db"
+if "$TOOL" query --snapshot "$WORKDIR/bad.db" --file src/a.cpp >/dev/null 2>"$WORKDIR/bad.err"; then
   echo "FAIL corrupt snapshot should fail" >&2
   fail=1
 else
-  grep -q "not valid JSON" "$WORKDIR/bad.err"
+  grep -q "rescan" "$WORKDIR/bad.err"
 fi
 
 # parse failure
@@ -205,7 +205,7 @@ mkdir -p "$BAD/include" "$BAD/src"
 echo 'int ok() { return 1; }' > "$BAD/src/ok.cpp"
 echo 'int broken( { return 1; }' > "$BAD/src/broken.cpp"
 write_db "$BAD" "$CXX" "-std=c++17" src/ok.cpp src/broken.cpp
-"$TOOL" scan -p "$BAD/build" --snapshot "$BAD/build/review.json" --root "$BAD" > "$BAD/scan.json"
+"$TOOL" scan -p "$BAD/build" --snapshot "$BAD/build/review.db" --root "$BAD" > "$BAD/scan.json"
 python3 -c 'import json,sys; data=json.load(open(sys.argv[1])); assert data["translation_units_failed"] >= 1; gaps=[g for g in data["gaps"] if g["kind"]=="parse_failed"]; assert gaps; assert any("expected" in g["message"] or "error" in g["message"] for g in gaps), gaps' "$BAD/scan.json"
 
 # pure C
@@ -227,11 +227,11 @@ int main(void) {
 }
 EOF
 write_db "$CPROJ" "$CC" "-std=c11" src/speed.c src/main.c
-"$TOOL" scan -p "$CPROJ/build" --snapshot "$CPROJ/build/review.json" --root "$CPROJ" > "$CPROJ/scan.json"
+"$TOOL" scan -p "$CPROJ/build" --snapshot "$CPROJ/build/review.db" --root "$CPROJ" > "$CPROJ/scan.json"
 python3 - "$CPROJ" "$TOOL" << 'PY'
 import json, subprocess, sys
 proj, tool = sys.argv[1], sys.argv[2]
-snap = proj + "/build/review.json"
+snap = proj + "/build/review.db"
 query = json.loads(subprocess.check_output(
     [tool, "query", "--snapshot", snap, "--file", "src/main.c", "--lines", "2:4"], text=True))
 assert any(item["qualified_name"] == "read_speed" for item in query["callees"]), query
@@ -264,14 +264,14 @@ git -C "$GIT" config user.name "review"
 git -C "$GIT" add include src
 git -C "$GIT" commit -q -m "base"
 # Clean tree still scans.
-"$TOOL" scan -p "$GIT/build" --snapshot "$GIT/build/review.json" --root "$GIT" > /dev/null
-python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$GIT/build/review.json"
+"$TOOL" scan -p "$GIT/build" --snapshot "$GIT/build/review.db" --root "$GIT" > /dev/null
+python3 -c 'import sqlite3,sys; con=sqlite3.connect(sys.argv[1]); assert con.execute("select value from meta where key=\"snapshot_id\"").fetchone()' "$GIT/build/review.db"
 
 sed -i.bak 's/int32_t getSpeed();/uint32_t getSpeed();/' "$GIT/include/vehicle.h"
 sed -i.bak 's/int32_t Vehicle::getSpeed()/uint32_t Vehicle::getSpeed()/' "$GIT/src/vehicle.cpp"
 rm -f "$GIT/include/vehicle.h.bak" "$GIT/src/vehicle.cpp.bak"
-"$TOOL" scan -p "$GIT/build" --snapshot "$GIT/build/review.json" --root "$GIT" > /dev/null
-"$TOOL" diff --snapshot "$GIT/build/review.json" > "$GIT/diff.json"
+"$TOOL" scan -p "$GIT/build" --snapshot "$GIT/build/review.db" --root "$GIT" > /dev/null
+"$TOOL" diff --snapshot "$GIT/build/review.db" > "$GIT/diff.json"
 python3 - "$GIT/diff.json" << 'PY'
 import json, sys
 data = json.load(open(sys.argv[1]))
@@ -290,7 +290,7 @@ PY
 git -C "$GIT" add include src
 git -C "$GIT" commit -q -m "unsigned"
 rm "$GIT/src/controller.cpp"
-"$TOOL" diff --snapshot "$GIT/build/review.json" > "$GIT/deleted.json"
+"$TOOL" diff --snapshot "$GIT/build/review.db" > "$GIT/deleted.json"
 python3 -c 'import json,sys; data=json.load(open(sys.argv[1])); assert any(item.get("deleted") or item.get("parsed") is False for item in data["changes"]), data' "$GIT/deleted.json"
 
 # CMake-style commands, builtin headers, cross-file calls, and body slices.
@@ -348,20 +348,24 @@ cat > "$CMAKE/commands.json" << EOF
 }
 EOF
 write_cmake_db "$CMAKE" "$CMAKE/commands.json"
-"$TOOL" scan -p "$CMAKE/build" --snapshot "$CMAKE/build/review.json" --root "$CMAKE" > "$CMAKE/scan.json"
+"$TOOL" scan -p "$CMAKE/build" --snapshot "$CMAKE/build/review.db" --root "$CMAKE" > "$CMAKE/scan.json"
 python3 - "$CMAKE" "$TOOL" << 'PY'
 import json, subprocess, sys
 proj, tool = sys.argv[1], sys.argv[2]
-snap_path = proj + "/build/review.json"
+snap_path = proj + "/build/review.db"
 scan = json.load(open(proj + "/scan.json"))
 assert scan["translation_units_failed"] == 0, scan
 assert scan["gaps"] == [], scan
-snap = json.load(open(snap_path))
-adds = [s for s in snap["symbols"] if s["name"] == "api_add"]
+import sqlite3
+con = sqlite3.connect(snap_path)
+con.row_factory = sqlite3.Row
+adds = [dict(s) for s in con.execute("select urn as id, definition_line, definition_end_line from symbols where name='api_add'")]
 assert len(adds) == 1, adds
 assert adds[0]["definition_end_line"] > adds[0]["definition_line"], adds[0]
-mains = [s for s in snap["symbols"] if s["name"] == "main"]
+assert adds[0]["id"] == "urn:codelint:c:api_add(int,int)", adds[0]
+mains = [dict(s) for s in con.execute("select urn as id, definition_file from symbols where name='main'")]
 assert {s["definition_file"] for s in mains} == {"sample/alpha.c", "sample/beta.c"}, mains
+assert {s["id"] for s in mains} == {"urn:codelint:c:sample/alpha.c:main()", "urn:codelint:c:sample/beta.c:main()"}, mains
 
 def run(*args):
     return json.loads(subprocess.check_output([tool, *args], text=True))
@@ -410,18 +414,19 @@ int bump(Counter& counter) {
 }
 EOF
 write_db "$OPS" "$CXX" "-std=c++17" src/counter.cpp src/use.cpp
-"$TOOL" scan -p "$OPS/build" --snapshot "$OPS/build/review.json" --root "$OPS" > "$OPS/scan.json"
+"$TOOL" scan -p "$OPS/build" --snapshot "$OPS/build/review.db" --root "$OPS" > "$OPS/scan.json"
 python3 - "$OPS" "$TOOL" << 'PY'
 import json, subprocess, sys
 proj, tool = sys.argv[1], sys.argv[2]
 scan = json.load(open(proj + "/scan.json"))
 assert scan["translation_units_failed"] == 0, scan
-snap = json.load(open(proj + "/build/review.json"))
-names = {item["name"] for item in snap["symbols"]}
+import sqlite3
+con = sqlite3.connect(proj + "/build/review.db")
+names = {row[0] for row in con.execute("select name from symbols")}
 assert "Counter" in names, names
 assert "operator+=" in names, names
 query = json.loads(subprocess.check_output(
-    [tool, "query", "--snapshot", proj + "/build/review.json", "--file", "src/use.cpp", "--lines", "3:3"],
+    [tool, "query", "--snapshot", proj + "/build/review.db", "--file", "src/use.cpp", "--lines", "3:3"],
     text=True))
 assert any(item.get("qualified_name") == "Counter::operator+=" for item in query["callees"]), query
 print("operator assertions passed")
@@ -464,13 +469,16 @@ cat > "$CXXCMAKE/commands.json" << EOF
 }
 EOF
 write_cmake_db "$CXXCMAKE" "$CXXCMAKE/commands.json"
-"$TOOL" scan -p "$CXXCMAKE/build" --snapshot "$CXXCMAKE/build/review.json" --root "$CXXCMAKE" > "$CXXCMAKE/scan.json"
+"$TOOL" scan -p "$CXXCMAKE/build" --snapshot "$CXXCMAKE/build/review.db" --root "$CXXCMAKE" > "$CXXCMAKE/scan.json"
 python3 - "$CXXCMAKE" "$TOOL" << 'PY'
 import json, subprocess, sys
 proj, tool = sys.argv[1], sys.argv[2]
-snap_path = proj + "/build/review.json"
+snap_path = proj + "/build/review.db"
 scan = json.load(open(proj + "/scan.json"))
 assert scan["translation_units_failed"] == 0, scan
+import sqlite3
+urns = {row[0] for row in sqlite3.connect(snap_path).execute("select urn from symbols where name='scale'")}
+assert urns == {"urn:codelint:cxx:scale(int)", "urn:codelint:cxx:scale(int,int)"}, urns
 
 def run(*args):
     return json.loads(subprocess.check_output([tool, *args], text=True))
@@ -514,22 +522,25 @@ cat > "$CFG/commands.json" << EOF
 }
 EOF
 write_cmake_db "$CFG" "$CFG/commands.json"
-"$TOOL" scan -p "$CFG/build" --snapshot "$CFG/build/review.json" --root "$CFG" > "$CFG/scan.json"
+"$TOOL" scan -p "$CFG/build" --snapshot "$CFG/build/review.db" --root "$CFG" > "$CFG/scan.json"
 python3 - "$CFG" "$TOOL" << 'PY'
 import json, subprocess, sys
 proj, tool = sys.argv[1], sys.argv[2]
-snap = json.load(open(proj + "/build/review.json"))
+import sqlite3
+con = sqlite3.connect(proj + "/build/review.db")
+con.row_factory = sqlite3.Row
 scan = json.load(open(proj + "/scan.json"))
 assert scan["translation_units_failed"] == 0, scan
-cfgs = [s for s in snap["symbols"] if s["name"] == "cfg_value"]
+cfgs = [dict(s) for s in con.execute("select urn as id, config from symbols where name='cfg_value'")]
 assert len(cfgs) == 2, cfgs
 assert len({s["config"] for s in cfgs}) == 2, cfgs
+assert len({s["id"] for s in cfgs}) == 1, cfgs
 
 def run(*args):
     return json.loads(subprocess.check_output([tool, *args], text=True))
 
 for sym in cfgs:
-    callees = run("callees", sym["id"], "--snapshot", proj + "/build/review.json", "--limit", "20")
+    callees = run("callees", sym["id"], "--config", sym["config"], "--snapshot", proj + "/build/review.db", "--limit", "20")
     names = {item["qualified_name"] for item in callees["callees"]}
     assert names in ({"left_only"}, {"right_only"}), (sym, names)
 print("config assertions passed")
@@ -557,7 +568,7 @@ cat > "$RES/commands.json" << EOF
 }
 EOF
 write_cmake_db "$RES" "$RES/commands.json"
-"$TOOL" scan -p "$RES/build" --snapshot "$RES/build/review.json" --root "$RES" > "$RES/scan.json"
+"$TOOL" scan -p "$RES/build" --snapshot "$RES/build/review.db" --root "$RES" > "$RES/scan.json"
 python3 -c 'import json,sys; data=json.load(open(sys.argv[1])); assert data["translation_units_failed"]==0, data' "$RES/scan.json"
 
 # An explicit resource directory must be kept. The probe header exists only there.
@@ -580,7 +591,7 @@ cat > "$PROBE/commands.json" << EOF
 }
 EOF
 write_cmake_db "$PROBE" "$PROBE/commands.json"
-"$TOOL" scan -p "$PROBE/build" --snapshot "$PROBE/build/review.json" --root "$PROBE" > "$PROBE/scan.json"
+"$TOOL" scan -p "$PROBE/build" --snapshot "$PROBE/build/review.db" --root "$PROBE" > "$PROBE/scan.json"
 python3 -c 'import json,sys; data=json.load(open(sys.argv[1])); assert data["translation_units_failed"]==0, data' "$PROBE/scan.json"
 
 MISS="$WORKDIR/missinghdr"
@@ -591,14 +602,12 @@ cat > "$MISS/src/ok.c" << 'EOF'
 int ok(void) { return 1; }
 EOF
 write_db "$MISS" "$CC" "-std=c11" src/ok.c
-"$TOOL" scan -p "$MISS/build" --snapshot "$MISS/build/review.json" --root "$MISS" > "$MISS/scan.json"
+"$TOOL" scan -p "$MISS/build" --snapshot "$MISS/build/review.db" --root "$MISS" > "$MISS/scan.json"
 python3 -c 'import json,sys; data=json.load(open(sys.argv[1])); assert any("no_such_review_header.h" in g["message"] for g in data["gaps"]), data' "$MISS/scan.json"
 
-python3 - "$CMAKE/build/review.json" "$WORKDIR/old.json" << 'PY'
+python3 - "$WORKDIR/old.json" << 'PY'
 import json, sys
-snap = json.load(open(sys.argv[1]))
-snap["format"] = 1
-json.dump(snap, open(sys.argv[2], "w"))
+json.dump({"format": 1, "snapshot_id": "old", "root": "/tmp"}, open(sys.argv[1], "w"))
 PY
 if "$TOOL" query --snapshot "$WORKDIR/old.json" --file src/api.c --lines 3:3 >/dev/null 2>"$WORKDIR/old.err"; then
   echo "FAIL old snapshot format should require a rescan" >&2
@@ -630,8 +639,8 @@ git -C "$BODY" add include src
 git -C "$BODY" commit -q -m "base"
 sed -i.bak 's/int sum = a + b;/int sum = a + b + 0;/' "$BODY/src/api.c"
 rm -f "$BODY/src/api.c.bak"
-"$TOOL" scan -p "$BODY/build" --snapshot "$BODY/build/review.json" --root "$BODY" > /dev/null
-"$TOOL" diff --snapshot "$BODY/build/review.json" > "$BODY/diff.json"
+"$TOOL" scan -p "$BODY/build" --snapshot "$BODY/build/review.db" --root "$BODY" > /dev/null
+"$TOOL" diff --snapshot "$BODY/build/review.db" > "$BODY/diff.json"
 python3 - "$BODY/diff.json" << 'PY'
 import json, sys
 data = json.load(open(sys.argv[1]))
@@ -649,7 +658,7 @@ note "batch matches single queries"
 python3 - "$CMAKE" "$TOOL" << 'PY'
 import json, subprocess, sys, time
 proj, tool = sys.argv[1], sys.argv[2]
-snap = proj + "/build/review.json"
+snap = proj + "/build/review.db"
 single = json.loads(subprocess.check_output(
     [tool, "query", "--snapshot", snap, "--file", "src/api.c", "--lines", "3:3", "--limit", "20"],
     text=True))
@@ -683,7 +692,7 @@ with open(os.path.join(root, "build", "compile_commands.json"), "w") as out:
 PY
 (
   cd "$ROOT"
-  "$TOOL" scan -p "$REL/build" --snapshot "$REL/build/review.json" --root "$REL" > "$REL/scan.json"
+  "$TOOL" scan -p "$REL/build" --snapshot "$REL/build/review.db" --root "$REL" > "$REL/scan.json"
 )
 python3 - "$REL/scan.json" << 'PY'
 import json, sys
@@ -693,6 +702,98 @@ assert scan["translation_units_failed"] == 0, scan
 assert scan["files_indexed"] >= 1, scan
 assert scan["symbols"] >= 1, scan
 print("relative compile database assertions passed")
+PY
+
+note "incremental scan reindexes dirty translation units only"
+INC="$WORKDIR/inc"
+mkdir -p "$INC/include" "$INC/src"
+cat > "$INC/include/shared.h" << 'EOF'
+#pragma once
+int shared_value(void);
+EOF
+cat > "$INC/src/left.c" << 'EOF'
+#include "shared.h"
+int left(void) { return shared_value(); }
+EOF
+cat > "$INC/src/right.c" << 'EOF'
+#include "shared.h"
+int right(void) { return shared_value(); }
+EOF
+cat > "$INC/src/alone.c" << 'EOF'
+int alone(void) { return 3; }
+EOF
+cat > "$INC/src/shared.c" << 'EOF'
+#include "shared.h"
+int shared_value(void) { return 7; }
+EOF
+write_db "$INC" "$CC" "-std=c11" src/left.c src/right.c src/alone.c src/shared.c
+"$TOOL" scan -p "$INC/build" --snapshot "$INC/build/review.db" --root "$INC" > "$INC/scan1.json" 2> "$INC/scan1.err"
+grep -q "reindexed 4 of 4" "$INC/scan1.err"
+python3 - "$INC" << 'PY'
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1] + "/build/review.db")
+urns = {row[0] for row in con.execute("select urn from symbols where name='shared_value'")}
+assert urns == {"urn:codelint:c:shared_value()"}, urns
+print("initial incremental urns", urns)
+PY
+printf '\n// left change\n' >> "$INC/src/left.c"
+"$TOOL" scan -p "$INC/build" --snapshot "$INC/build/review.db" --root "$INC" > "$INC/scan2.json" 2> "$INC/scan2.err"
+grep -q "reindexed 1 of 4" "$INC/scan2.err"
+python3 - "$INC" "$TOOL" << 'PY'
+import json, sqlite3, subprocess, sys
+proj, tool = sys.argv[1], sys.argv[2]
+con = sqlite3.connect(proj + "/build/review.db")
+urn = con.execute("select urn from symbols where name='shared_value'").fetchone()[0]
+assert urn == "urn:codelint:c:shared_value()", urn
+callers = json.loads(subprocess.check_output(
+    [tool, "callers", urn, "--snapshot", proj + "/build/review.db", "--limit", "20"], text=True))
+files = {item["file"] for item in callers["callers"]}
+assert files == {"src/left.c", "src/right.c"}, callers
+print("cpp incremental assertions passed")
+PY
+printf '\n// header change\n' >> "$INC/include/shared.h"
+"$TOOL" scan -p "$INC/build" --snapshot "$INC/build/review.db" --root "$INC" > "$INC/scan3.json" 2> "$INC/scan3.err"
+grep -q "reindexed 3 of 4" "$INC/scan3.err"
+"$TOOL" scan -p "$INC/build" --snapshot "$INC/build/review.db" --root "$INC" > "$INC/scan4.json" 2> "$INC/scan4.err"
+grep -q "reindexed 0 of 4" "$INC/scan4.err"
+
+note "URN stability and file-local C symbols"
+URN="$WORKDIR/urn"
+mkdir -p "$URN/src"
+cat > "$URN/src/local.c" << 'EOF'
+static int hidden(void) { return 1; }
+int visible(void) { return hidden(); }
+EOF
+write_db "$URN" "$CC" "-std=c11" src/local.c
+"$TOOL" scan -p "$URN/build" --snapshot "$URN/build/review.db" --root "$URN" > /dev/null
+python3 - "$URN" "$TOOL" << 'PY'
+import sqlite3, subprocess, sys
+proj, tool = sys.argv[1], sys.argv[2]
+con = sqlite3.connect(proj + "/build/review.db")
+rows = {name: urn for urn, name in con.execute("select urn, name from symbols")}
+assert rows["visible"] == "urn:codelint:c:visible()", rows
+assert rows["hidden"] == "urn:codelint:c:src/local.c:hidden()", rows
+subprocess.check_call([tool, "scan", "-p", proj + "/build", "--snapshot", proj + "/build/review.db", "--root", proj], stdout=subprocess.DEVNULL)
+con = sqlite3.connect(proj + "/build/review.db")
+again = {name: urn for urn, name in con.execute("select urn, name from symbols")}
+assert again == rows, (rows, again)
+print("urn assertions passed")
+PY
+
+note "concurrent read-only queries"
+python3 - "$INC" "$TOOL" << 'PY'
+import json, subprocess, sys
+proj, tool = sys.argv[1], sys.argv[2]
+snap = proj + "/build/review.db"
+cmd = [tool, "query", "--snapshot", snap, "--file", "src/left.c", "--lines", "2:2", "--limit", "20"]
+procs = [subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
+rows = []
+for proc in procs:
+    out, err = proc.communicate(timeout=30)
+    assert proc.returncode == 0, err
+    rows.append(json.loads(out))
+assert rows[0]["targets"] == rows[1]["targets"], rows
+print("concurrent query assertions passed")
 PY
 
 if [[ "$fail" -ne 0 ]]; then
