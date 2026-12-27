@@ -13,5 +13,5 @@ cmake --build build -j$(nproc)
 bash tests/run_lit_tests.sh
 ```
 
-- Branch in-place: `git switch -c feature/<name>` (no sibling worktree required).
+- Prefer a sibling worktree: `git worktree add ../codelint-<name> -b feature/<name> origin/main`. Use `git switch -c feature/<name>` only if worktree creation fails.
 - Do not use `cmake --preset default` here — it expects LLVM 21 on Linux.
