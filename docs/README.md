@@ -8,6 +8,7 @@ Repository index: [readme.md](../readme.md).
 | [clang-tidy-integration.md](clang-tidy-integration.md) | Installing the plugin, `.clang-tidy`, output formats, and CI |
 | [check-docs/](check-docs/README.md) | One page per documented check |
 | [cpp-review-context.md](cpp-review-context.md) | Scan, lookup, and diff commands for review context |
+| [cpp-review-mcp.md](cpp-review-mcp.md) | Cursor MCP tools that call the review CLI |
 | [cpp-code-review-agent.md](cpp-code-review-agent.md) | Design discussion. The implemented tool is `cpp-review-context`. |
 
 Other entry points outside this directory:

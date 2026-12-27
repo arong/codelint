@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "cpp-review-context": {
+      "type": "stdio",
+      "command": "python3",
+      "args": [
+        "${workspaceFolder}/tools/cpp-review-mcp/server.py",
+        "--root",
+        "${workspaceFolder}"
+      ]
+    }
+  }
+}

@@ -42,7 +42,10 @@ jobs:
 
           business=false
           for file in "${changed[@]+"${changed[@]}"}"; do
-            if [[ "${file}" == src/* || "${file}" == include/* ]]; then
+            if [[ "${file}" == src/* || "${file}" == include/* \
+               || "${file}" == tests/review/* || "${file}" == tools/* \
+               || "${file}" == CMakeLists.txt \
+               || "${file}" == .github/workflows/code-check.yml ]]; then
               business=true
               break
             fi
@@ -212,6 +215,7 @@ jobs:
             export CC=clang-15
           fi
           bash tests/review/run_review_tests.sh
+          bash tests/review/run_mcp_tests.sh
 
       - name: Verify plugin loads (LLVM 15 compatibility check)
         if: matrix.llvm_version == 15
