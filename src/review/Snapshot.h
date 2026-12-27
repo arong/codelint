@@ -9,7 +9,7 @@ namespace codelint {
 namespace review {
 
 constexpr int kSnapshotFormat = 3;
-constexpr int kSchemaVersion = 3;
+constexpr int kSchemaVersion = 4;
 
 struct FileRecord {
   std::string Path;

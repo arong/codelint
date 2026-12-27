@@ -1139,6 +1139,9 @@ bool mergeFacts(const std::vector<TuFact>& Facts, const std::string& Root, Snaps
       if (const SymbolRecord* Owner = enclosing(Functions, Ref.File, Ref.Line, Ref.Config))
         FromId = Owner->Id;
     }
+    // Declaration-site mentions such as parameter types have no function owner.
+    if (FromId.empty())
+      continue;
     std::string Dedup = FromId + "|" + ToId + "|" + Ref.Kind + "|" + Ref.File + "|" +
                         std::to_string(Ref.Line) + "|" + std::to_string(Ref.Column) + "|" +
                         Ref.Config + "|" + std::to_string(Ref.TuId);
