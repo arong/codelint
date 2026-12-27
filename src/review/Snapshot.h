@@ -9,7 +9,7 @@ namespace codelint {
 namespace review {
 
 constexpr int kSnapshotFormat = 3;
-constexpr int kSchemaVersion = 2;
+constexpr int kSchemaVersion = 3;
 
 struct FileRecord {
   std::string Path;
@@ -43,6 +43,7 @@ struct ReferenceRecord {
   std::string Config;
   int64_t TuId = 0;
   std::string Target;
+  std::vector<std::string> Targets;
 };
 
 struct GapRecord {
@@ -95,6 +96,13 @@ struct CompileUnitRecord {
   std::string Target;
 };
 
+// Final URN ownership: one translation unit only owns the split symbol it saw.
+struct SymbolOwner {
+  std::string Urn;
+  std::string Config;
+  int64_t TuId = 0;
+};
+
 struct TuFact {
   CompileUnitRecord Unit;
   std::vector<std::string> Includes;
@@ -109,9 +117,14 @@ struct Snapshot {
   std::string SnapshotId;
   std::string Root;
   std::string CompileDb;
+  std::string Repo;
+  std::string Branch;
+  std::string Tag;
+  std::string Commit;
   std::vector<FileRecord> Files;
   std::vector<SymbolRecord> Symbols;
   std::vector<ReferenceRecord> References;
+  std::vector<SymbolOwner> SymbolOwners;
   std::vector<GapRecord> Gaps;
   unsigned TranslationUnits = 0;
   unsigned TranslationUnitsFailed = 0;

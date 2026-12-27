@@ -131,13 +131,18 @@ write_db "$PROJ" "$CXX" "-std=c++17" src/vehicle.cpp src/controller.cpp
 "$TOOL" scan -p "$PROJ/build" --snapshot "$PROJ/build/review.db" --root "$PROJ" > "$PROJ/scan.json"
 
 python3 - "$PROJ" "$TOOL" << 'PY'
-import json, subprocess, sys
+import json, sqlite3, subprocess, sys
 proj, tool = sys.argv[1], sys.argv[2]
 snap = proj + "/build/review.db"
 scan = json.load(open(proj + "/scan.json"))
 assert scan["translation_units_failed"] == 0, scan
 assert scan["symbols"] >= 4, scan
 assert scan["gaps"] == [], scan
+meta = dict(sqlite3.connect(snap).execute("select key, value from meta"))
+assert meta.get("repo") == "", meta
+assert meta.get("branch") == "", meta
+assert meta.get("tag") == "", meta
+assert meta.get("commit") == "", meta
 
 def run(*args):
     out = subprocess.check_output([tool, *args], text=True)
@@ -330,9 +335,24 @@ git -C "$GIT" config user.email "review@example.com"
 git -C "$GIT" config user.name "review"
 git -C "$GIT" add include src
 git -C "$GIT" commit -q -m "base"
+git -C "$GIT" remote add origin "https://example.com/review.git"
+git -C "$GIT" tag v1.0
 # Clean tree still scans.
 "$TOOL" scan -p "$GIT/build" --snapshot "$GIT/build/review.db" --root "$GIT" > /dev/null
-python3 -c 'import sqlite3,sys; con=sqlite3.connect(sys.argv[1]); assert con.execute("select value from meta where key=\"snapshot_id\"").fetchone()' "$GIT/build/review.db"
+python3 - "$GIT" << 'PY'
+import sqlite3, subprocess, sys
+root = sys.argv[1]
+con = sqlite3.connect(root + "/build/review.db")
+meta = dict(con.execute("select key, value from meta"))
+assert meta.get("snapshot_id"), meta
+assert meta.get("repo") == "https://example.com/review.git", meta
+branch = subprocess.check_output(["git", "-C", root, "rev-parse", "--abbrev-ref", "HEAD"], text=True).strip()
+commit = subprocess.check_output(["git", "-C", root, "rev-parse", "HEAD"], text=True).strip()
+assert meta.get("branch") == branch, meta
+assert meta.get("commit") == commit, meta
+assert meta.get("tag") == "v1.0", meta
+print("git meta assertions passed")
+PY
 
 sed -i.bak 's/int32_t getSpeed();/uint32_t getSpeed();/' "$GIT/include/vehicle.h"
 sed -i.bak 's/int32_t Vehicle::getSpeed()/uint32_t Vehicle::getSpeed()/' "$GIT/src/vehicle.cpp"
@@ -458,6 +478,11 @@ assert {item["id"] for item in mains_found["candidates"]} == {
 }, mains_found
 local_main = run("inspect", "sample/beta.c:main()", "--snapshot", snap_path)
 assert local_main["symbol"]["id"] == "urn:codelint:c:sample/beta.c:main()", local_main
+short_main = run("inspect", "sample/beta.c:main", "--snapshot", snap_path)
+assert short_main["symbol"]["id"] == "urn:codelint:c:sample/beta.c:main()", short_main
+alpha_main = run("inspect", "sample/alpha.c:main", "--snapshot", snap_path)
+assert alpha_main["symbol"]["targets"] == ["alpha"], alpha_main
+assert short_main["symbol"]["targets"] == ["beta"], short_main
 print("cmake assertions passed")
 PY
 
@@ -955,6 +980,9 @@ assert rows["hidden"] == "urn:codelint:c:src/local.c:hidden()", rows
 hidden = json.loads(subprocess.check_output(
     [tool, "inspect", "src/local.c:hidden()", "--snapshot", proj + "/build/review.db"], text=True))
 assert hidden["symbol"]["id"] == rows["hidden"], hidden
+short_hidden = json.loads(subprocess.check_output(
+    [tool, "inspect", "src/local.c:hidden", "--snapshot", proj + "/build/review.db"], text=True))
+assert short_hidden["symbol"]["id"] == rows["hidden"], short_hidden
 subprocess.check_call([tool, "scan", "-p", proj + "/build", "--snapshot", proj + "/build/review.db", "--root", proj], stdout=subprocess.DEVNULL)
 con = sqlite3.connect(proj + "/build/review.db")
 again = {name: urn for urn, name in con.execute("select urn, name from symbols")}
@@ -1023,7 +1051,133 @@ callers = json.loads(subprocess.check_output(
     [tool, "callers", urn, "--target", "beta", "--snapshot", proj + "/build/review.db", "--limit", "20"],
     text=True))
 assert callers["callers"] and all(item.get("target") == "beta" for item in callers["callers"]), callers
+collapsed = json.loads(subprocess.check_output(
+    [tool, "callers", "shared_value", "--snapshot", proj + "/build/review.db", "--limit", "20"],
+    text=True))
+assert collapsed["found"] == 1, collapsed
+assert collapsed["callers"][0]["file"] == "src/shared.c", collapsed
+assert set(collapsed["callers"][0].get("targets") or [collapsed["callers"][0].get("target")]) == {
+    "alpha",
+    "beta",
+}, collapsed
 print("target assertions passed")
+PY
+
+note "same C name with different signatures stays split"
+SIG="$WORKDIR/sigs"
+mkdir -p "$SIG/include" "$SIG/src"
+cat > "$SIG/include/server.h" << 'EOF'
+void bytesToHuman(unsigned long long n);
+EOF
+cat > "$SIG/include/cli.h" << 'EOF'
+void bytesToHuman(char *buf, unsigned long a, long long b);
+EOF
+cat > "$SIG/src/server.c" << 'EOF'
+#include "server.h"
+void bytesToHuman(unsigned long long n) { (void)n; }
+void use_server(void) { bytesToHuman(1); }
+EOF
+cat > "$SIG/src/cli.c" << 'EOF'
+#include "cli.h"
+void bytesToHuman(char *buf, unsigned long a, long long b) {
+  (void)buf;
+  (void)a;
+  (void)b;
+}
+void use_cli(void) { bytesToHuman(0, 1, 2); }
+EOF
+cat > "$SIG/src/app.c" << 'EOF'
+#include "server.h"
+void use_app(void) { bytesToHuman(2); }
+EOF
+write_db "$SIG" "$CC" "-std=c11" src/server.c src/cli.c src/app.c
+"$TOOL" scan -p "$SIG/build" --snapshot "$SIG/build/review.db" --root "$SIG" > "$SIG/scan.json"
+python3 - "$SIG" "$TOOL" << 'PY'
+import json, sqlite3, subprocess, sys
+proj, tool = sys.argv[1], sys.argv[2]
+con = sqlite3.connect(proj + "/build/review.db")
+con.row_factory = sqlite3.Row
+rows = [dict(s) for s in con.execute(
+    "select urn as id, signature, definition_file from symbols where name='bytesToHuman' order by definition_file")]
+assert len(rows) == 2, rows
+assert {s["definition_file"] for s in rows} == {"src/cli.c", "src/server.c"}, rows
+assert len({s["id"] for s in rows}) == 2, rows
+schema = con.execute("select value from meta where key='schema_version'").fetchone()[0]
+assert schema == "3", schema
+
+def run(*args):
+    return json.loads(subprocess.check_output([tool, *args], text=True))
+
+server = run("inspect", "src/server.c:bytesToHuman", "--snapshot", proj + "/build/review.db")
+assert "unsigned long long" in server["symbol"]["signature"], server
+cli = run("lookup", "--snapshot", proj + "/build/review.db",
+          "--symbol", "bytesToHuman(char*,unsignedlong,longlong)", "--limit", "20")
+assert any(item["definition_file"] == "src/cli.c" for item in cli["targets"]), cli
+server_id = next(s["id"] for s in rows if s["definition_file"] == "src/server.c")
+callers = run("callers", server_id, "--snapshot", proj + "/build/review.db", "--limit", "20")
+files = {item["file"] for item in callers["callers"]}
+assert "src/server.c" in files and "src/app.c" in files, callers
+print("signature split assertions passed")
+PY
+
+note "identical definitions across configs do not need --config"
+SAME="$WORKDIR/samecfg"
+mkdir -p "$SAME/src"
+cat > "$SAME/src/same.c" << 'EOF'
+int shared_fn(void) { return FLAG; }
+int use_shared_fn(void) { return shared_fn(); }
+EOF
+cat > "$SAME/commands.json" << EOF
+{
+  "compiler": "$CC",
+  "commands": [
+    {"file": "src/same.c", "std": "-std=c11", "flags": "-DFLAG=7", "output": "CMakeFiles/left.dir/src/same.c.o"},
+    {"file": "src/same.c", "std": "-std=c11", "flags": "-DFLAG=7 -DEXTRA=1", "output": "CMakeFiles/right.dir/src/same.c.o"}
+  ]
+}
+EOF
+write_cmake_db "$SAME" "$SAME/commands.json"
+"$TOOL" scan -p "$SAME/build" --snapshot "$SAME/build/review.db" --root "$SAME" > "$SAME/scan.json"
+python3 - "$SAME" "$TOOL" << 'PY'
+import json, sqlite3, subprocess, sys
+proj, tool = sys.argv[1], sys.argv[2]
+con = sqlite3.connect(proj + "/build/review.db")
+cfgs = {row[0] for row in con.execute("select config from symbols where name='shared_fn'")}
+assert len(cfgs) == 2, cfgs
+inspected = json.loads(subprocess.check_output(
+    [tool, "inspect", "shared_fn", "--snapshot", proj + "/build/review.db"], text=True))
+assert inspected["symbol"]["definition_file"] == "src/same.c", inspected
+callers = json.loads(subprocess.check_output(
+    [tool, "callers", "shared_fn", "--snapshot", proj + "/build/review.db", "--limit", "20"],
+    text=True))
+assert callers["found"] == 1, callers
+print("identical config assertions passed")
+PY
+
+note "declaration line uses the function name"
+DECL="$WORKDIR/declline"
+mkdir -p "$DECL/src"
+cat > "$DECL/src/export.c" << 'EOF'
+#define API
+API int exported(void) {
+  return 1;
+}
+EOF
+write_db "$DECL" "$CC" "-std=c11" src/export.c
+"$TOOL" scan -p "$DECL/build" --snapshot "$DECL/build/review.db" --root "$DECL" > /dev/null
+python3 - "$DECL" "$TOOL" << 'PY'
+import json, sqlite3, subprocess, sys
+proj, tool = sys.argv[1], sys.argv[2]
+con = sqlite3.connect(proj + "/build/review.db")
+row = con.execute("select line, end_line, definition_line, definition_end_line from symbols where name='exported'").fetchone()
+assert row[0] == 2, row
+assert row[1] >= 3, row
+assert row[3] > row[2], row
+body = json.loads(subprocess.check_output(
+    [tool, "lookup", "--snapshot", proj + "/build/review.db", "--file", "src/export.c", "--lines", "3:3"],
+    text=True))
+assert any(item["qualified_name"] == "exported" for item in body["targets"]), body
+print("declaration line assertions passed")
 PY
 
 note "test directory is not scanned"
