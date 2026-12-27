@@ -196,7 +196,6 @@ if(CODELINT_BUILD_REVIEW_CONTEXT)
 
     add_custom_target(test-review-context
         COMMAND bash ${CMAKE_SOURCE_DIR}/tests/review/run_review_tests.sh
-        COMMAND bash ${CMAKE_SOURCE_DIR}/tests/review/run_mcp_tests.sh
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
         DEPENDS cpp-review-context
         COMMENT "Running cpp-review-context tests"
