@@ -48,7 +48,7 @@ jobs:
 
             for file in "${changed[@]+"${changed[@]}"}"; do
               case "${file}" in
-                src/codelint_plugin/*|include/*|tests/lit_style_tests_v2/*|tests/run_lit_tests.sh|tests/CodeLintTest/*)
+                src/codelint_plugin/*|src/review/*|include/*|tests/lit_style_tests_v2/*|tests/run_lit_tests.sh|tests/CodeLintTest/*)
                   plugin=true
                   ;;
               esac

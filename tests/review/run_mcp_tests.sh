@@ -68,6 +68,7 @@ PY
 
 python3 - "$SERVER" "$TOOL" "$PROJ" << 'PY'
 import json
+import os
 import subprocess
 import sys
 
@@ -154,7 +155,62 @@ inspect = call("cpp_review_inspect", {"symbol": "Vehicle::getSpeed()"})
 symbol = inspect.get("symbol") or {}
 assert "getSpeed" in (symbol.get("qualified_name") or symbol.get("id") or ""), inspect
 
+# A ping must still complete while a tool call is running.
+proc.stdin.write(json.dumps({
+    "jsonrpc": "2.0",
+    "id": 1000,
+    "method": "tools/call",
+    "params": {"name": "cpp_review_lookup", "arguments": {"symbol": "Vehicle::getSpeed"}},
+}) + "\n")
+proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1001, "method": "ping"}) + "\n")
+proc.stdin.flush()
+seen = {}
+while 1000 not in seen or 1001 not in seen:
+    line = proc.stdout.readline()
+    if not line:
+        raise SystemExit("MCP server closed stdout during ping overlap")
+    reply = json.loads(line)
+    seen[reply.get("id")] = reply
+assert "result" in seen[1001], seen[1001]
+assert "result" in seen[1000], seen[1000]
+
 proc.stdin.close()
 proc.wait(timeout=5)
 print("mcp tests passed")
+
+# New compile commands must invalidate an existing snapshot.
+extra = os.path.join(proj, "src", "monitor.cpp")
+with open(extra, "w") as out:
+    out.write('#include "vehicle.h"\nint monitor(Vehicle& vehicle) { return vehicle.getSpeed(); }\n')
+db_path = os.path.join(proj, "build", "compile_commands.json")
+with open(db_path) as inp:
+    cmds = json.load(inp)
+cmds.append({
+    "directory": proj,
+    "file": extra,
+    "command": cmds[0]["command"].replace("vehicle.cpp", "monitor.cpp"),
+})
+with open(db_path, "w") as out:
+    json.dump(cmds, out)
+
+proc = subprocess.Popen(
+    [sys.executable, server, "--root", proj, "--tool", tool],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+)
+next_id = 1
+rpc("initialize", {
+    "protocolVersion": "2025-03-26",
+    "capabilities": {},
+    "clientInfo": {"name": "mcp-test", "version": "0"},
+})
+rpc("notifications/initialized", notify=True)
+lookup = call("cpp_review_lookup", {"file": "src/monitor.cpp", "start_line": 1, "end_line": 2})
+names = [item.get("qualified_name") or "" for item in lookup.get("targets") or []]
+assert any("monitor" in name for name in names), lookup
+proc.stdin.close()
+proc.wait(timeout=5)
+print("mcp stale snapshot tests passed")
 PY

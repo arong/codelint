@@ -42,7 +42,7 @@ Override with `CPP_REVIEW_CONTEXT`, `CPP_REVIEW_COMPILE_DB`, `CPP_REVIEW_SNAPSHO
 | `cpp_review_usages` | `usages` |
 | `cpp_review_diff` | `diff` |
 
-Lookup tools create the snapshot when it is missing. If a result is `stale`, the server rescans once and retries. `cpp_review_scan` with `refresh: true` rebuilds the snapshot after source or compile-command changes.
+Lookup tools create the snapshot when it is missing. Before reuse, the server checks the snapshot root, compile database, schema, indexed file hashes, and `compile_commands.json`. If any of those no longer match, it rescans. If a result is `stale`, the server rescans once and retries. `cpp_review_scan` with `refresh: true` rebuilds the snapshot after source or compile-command changes. `cpp_review_diff` defaults to `origin/main`, then `main`, so a committed feature branch still shows the review range.
 
 The first scan of this repository indexes the review CLI itself and can take a few minutes. Run it once before an agent session if you want the first lookup to return immediately:
 

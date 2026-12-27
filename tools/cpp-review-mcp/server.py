@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -44,6 +46,7 @@ def log(message: str) -> None:
 class Transport:
     def __init__(self) -> None:
         self.framing = "ndjson"
+        self.write_lock = threading.Lock()
 
     def read(self) -> dict[str, Any] | None:
         stdin = sys.stdin.buffer
@@ -76,14 +79,15 @@ class Transport:
     def write(self, message: dict[str, Any]) -> None:
         payload = json.dumps(message, ensure_ascii=False, separators=(",", ":"))
         stdout = sys.stdout.buffer
-        if self.framing == "headers":
-            encoded = payload.encode("utf-8")
-            stdout.write(f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii"))
-            stdout.write(encoded)
-        else:
-            stdout.write(payload.encode("utf-8"))
-            stdout.write(b"\n")
-        stdout.flush()
+        with self.write_lock:
+            if self.framing == "headers":
+                encoded = payload.encode("utf-8")
+                stdout.write(f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii"))
+                stdout.write(encoded)
+            else:
+                stdout.write(payload.encode("utf-8"))
+                stdout.write(b"\n")
+            stdout.flush()
 
 
 class ReviewContext:
@@ -99,6 +103,7 @@ class ReviewContext:
         self.compile_db_override = compile_db
         self.snapshot_override = snapshot
         self.lock = threading.Lock()
+        self.scanning = False
 
     def tool_path(self) -> Path:
         candidates: list[Path] = []
@@ -177,25 +182,87 @@ class ReviewContext:
     def scan(self) -> dict[str, Any]:
         snapshot = self.snapshot_path()
         snapshot.parent.mkdir(parents=True, exist_ok=True)
-        result = self.run(
-            [
-                "scan",
-                "-p",
-                str(self.compile_db_dir()),
-                "--snapshot",
-                str(snapshot),
-                "--root",
-                str(self.root),
-            ],
-            SCAN_TIMEOUT_SEC,
-        )
+        self.scanning = True
+        try:
+            result = self.run(
+                [
+                    "scan",
+                    "-p",
+                    str(self.compile_db_dir()),
+                    "--snapshot",
+                    str(snapshot),
+                    "--root",
+                    str(self.root),
+                ],
+                SCAN_TIMEOUT_SEC,
+            )
+        finally:
+            self.scanning = False
         result["root"] = str(self.root)
         result["compile_commands"] = str(self.compile_db_dir() / "compile_commands.json")
         return result
 
-    def ensure_snapshot(self, refresh: bool = False) -> dict[str, Any] | None:
+    def snapshot_stale_reason(self) -> str | None:
         snapshot = self.snapshot_path()
-        if refresh or not snapshot.is_file():
+        if not snapshot.is_file():
+            return "snapshot is missing"
+        compile_db = self.compile_db_dir() / "compile_commands.json"
+        try:
+            con = sqlite3.connect(f"file:{snapshot}?mode=ro", uri=True)
+        except sqlite3.Error:
+            return "snapshot cannot be opened"
+        try:
+            meta = dict(con.execute("SELECT key, value FROM meta"))
+            units = {
+                row[0]
+                for row in con.execute("SELECT file FROM compile_units")
+            }
+            files = list(con.execute("SELECT path, sha256 FROM files"))
+        except sqlite3.Error:
+            return "snapshot metadata cannot be read"
+        finally:
+            con.close()
+
+        if meta.get("format") != "3" or meta.get("schema_version") != "4":
+            return "snapshot schema is outdated"
+
+        stored_root = Path(meta.get("root") or "")
+        if not stored_root:
+            return "snapshot is missing root"
+        try:
+            if stored_root.resolve() != self.root:
+                return "snapshot root does not match the current tree"
+        except OSError:
+            return "snapshot root cannot be resolved"
+
+        stored_db = Path(meta.get("compile_db") or "")
+        try:
+            if stored_db and stored_db.resolve() != self.compile_db_dir():
+                return "snapshot compile database does not match the current build"
+        except OSError:
+            return "snapshot compile database cannot be resolved"
+
+        if compile_db.is_file() and compile_db.stat().st_mtime > snapshot.stat().st_mtime:
+            return "compile_commands.json is newer than the snapshot"
+
+        expected_units = compile_unit_files(compile_db, self.root)
+        if expected_units != units:
+            return "compile_commands.json no longer matches the snapshot"
+
+        for stored, digest in files:
+            path = Path(stored)
+            if not path.is_absolute():
+                path = self.root / stored
+            if not path.is_file():
+                return f"indexed file is missing: {stored}"
+            if file_sha256(path) != digest:
+                return f"indexed file changed: {stored}"
+        return None
+
+    def ensure_snapshot(self, refresh: bool = False) -> dict[str, Any] | None:
+        reason = "refresh requested" if refresh else self.snapshot_stale_reason()
+        if reason:
+            log(f"rescanning snapshot: {reason}")
             return self.scan()
         return None
 
@@ -204,7 +271,9 @@ class ReviewContext:
             scanned = self.ensure_snapshot()
             snapshot = str(self.snapshot_path())
             result = self.run([*args, "--snapshot", snapshot], QUERY_TIMEOUT_SEC)
-            if refresh_if_stale and result.get("stale"):
+            if refresh_if_stale and (
+                result.get("stale") or self.snapshot_stale_reason() is not None
+            ):
                 scanned = self.scan()
                 result = self.run([*args, "--snapshot", snapshot], QUERY_TIMEOUT_SEC)
             if scanned is not None:
@@ -219,14 +288,56 @@ class ReviewContext:
 
     def scan_tool(self, refresh: bool = True) -> dict[str, Any]:
         with self.lock:
-            snapshot = self.snapshot_path()
-            if refresh or not snapshot.is_file():
-                return self.scan()
+            scanned = self.ensure_snapshot(refresh=refresh)
+            if scanned is not None:
+                return scanned
             return {
-                "snapshot": str(snapshot),
+                "snapshot": str(self.snapshot_path()),
                 "skipped": True,
-                "reason": "snapshot already exists; pass refresh=true to rescan",
+                "reason": "snapshot is current; pass refresh=true to rescan",
             }
+
+    def default_diff_base(self) -> str | None:
+        for candidate in ("origin/main", "main"):
+            completed = subprocess.run(
+                ["git", "-C", str(self.root), "rev-parse", "--verify", candidate],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            if completed.returncode == 0:
+                return candidate
+        return None
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def in_test_directory(path: str) -> bool:
+    parts = path.replace("\\", "/").split("/")
+    return any(part in {"test", "tests"} for part in parts)
+
+
+def compile_unit_files(compile_db: Path, root: Path) -> set[str]:
+    commands = json.loads(compile_db.read_text())
+    files: set[str] = set()
+    for command in commands:
+        source = Path(command.get("file") or "")
+        if not source.is_absolute():
+            source = Path(command.get("directory") or root) / source
+        try:
+            rel = str(source.resolve().relative_to(root))
+        except ValueError:
+            continue
+        rel = rel.replace("\\", "/")
+        if not in_test_directory(rel):
+            files.add(rel)
+    return files
 
 
 def json_schema(properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
@@ -374,7 +485,10 @@ TOOLS: list[dict[str, Any]] = [
             {
                 "base": {
                     "type": "string",
-                    "description": "Git revision to diff against, for example origin/main.",
+                    "description": (
+                        "Git revision to diff against. Defaults to origin/main, then main, "
+                        "then the working tree versus HEAD."
+                    ),
                 },
                 **COMMON_FILTERS,
             }
@@ -439,6 +553,8 @@ class Server:
         self.context = context
         self.transport = Transport()
         self.initialized = False
+        self.workers: list[threading.Thread] = []
+        self.workers_lock = threading.Lock()
 
     def reply(self, request_id: Any, result: dict[str, Any]) -> None:
         self.transport.write({"jsonrpc": "2.0", "id": request_id, "result": result})
@@ -538,6 +654,8 @@ class Server:
         if name == "cpp_review_diff":
             args = ["diff"]
             base = as_str(arguments.get("base"), "base")
+            if not base:
+                base = self.context.default_diff_base()
             if base:
                 args.extend(["--base", base])
             add_filters(args, arguments)
@@ -569,9 +687,23 @@ class Server:
             self.reply(request_id, {"tools": TOOLS})
             return
         if method == "tools/call":
-            self.handle_tools_call(request_id, params)
+            worker = threading.Thread(
+                target=self.handle_tools_call,
+                args=(request_id, params),
+                daemon=True,
+            )
+            with self.workers_lock:
+                self.workers.append(worker)
+            worker.start()
             return
         self.reply_error(request_id, -32601, f"method not found: {method}")
+
+    def join_workers(self) -> None:
+        with self.workers_lock:
+            workers = list(self.workers)
+            self.workers.clear()
+        for worker in workers:
+            worker.join()
 
     def serve(self) -> None:
         while True:
@@ -587,6 +719,7 @@ class Server:
                 )
                 continue
             if message is None:
+                self.join_workers()
                 return
             if isinstance(message, list):
                 for item in message:

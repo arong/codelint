@@ -10,7 +10,7 @@ When you need a C/C++ definition, caller, callee, usage, or the code a diff touc
 - `cpp_review_lookup` with `file` plus `start_line`/`end_line` for the slice you are reading
 - `cpp_review_inspect` for one symbol definition
 - `cpp_review_callers`, `cpp_review_callees`, `cpp_review_usages` for one symbol
-- `cpp_review_diff` for the current change set
+- `cpp_review_diff` for the current change set; omit `base` to compare against `origin/main`
 - `cpp_review_scan` after a rebuild, or when a result reports `stale`
 
 Short names such as `Vehicle::getSpeed` are enough. If a result is `ambiguous`, pick a candidate signature and query again.
