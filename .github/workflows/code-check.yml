@@ -7,6 +7,54 @@ on:
     branches: ['*']
 
 jobs:
+  detect-changes:
+    runs-on: ubuntu-latest
+    outputs:
+      business: ${{ steps.filter.outputs.business }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect business code changes
+        id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+            head="${{ github.event.pull_request.head.sha }}"
+          else
+            base="${{ github.event.before }}"
+            head="${GITHUB_SHA}"
+          fi
+
+          if [ -z "${base}" ] || [ "${base}" = "0000000000000000000000000000000000000000" ]; then
+            echo "No comparable base commit; running LLVM checks"
+            echo "business=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          mapfile -t changed < <(git diff --name-only "${base}" "${head}")
+          echo "Changed files:"
+          printf '  %s\n' "${changed[@]+"${changed[@]}"}"
+
+          business=false
+          for file in "${changed[@]+"${changed[@]}"}"; do
+            if [[ "${file}" == src/* || "${file}" == include/* ]]; then
+              business=true
+              break
+            fi
+          done
+
+          echo "business=${business}" >> "${GITHUB_OUTPUT}"
+          if [ "${business}" = "true" ]; then
+            echo "Business code changed; LLVM checks will run"
+          else
+            echo "No business code changes; skipping LLVM checks"
+          fi
+
   whitespace:
     runs-on: ubuntu-latest
 
@@ -88,6 +136,8 @@ jobs:
           echo "📊 Total files checked: $(find . -type f \( -name '*.cpp' -o -name '*.h' -o -name '*.txt' -o -name '*.md' -o -name '*.sh' -o -name '*.py' \) ! -path './build/*' ! -path './.git/*' | wc -l | tr -d ' ')"
 
   build-and-test:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.business == 'true'
     runs-on: ubuntu-latest
     container: ubuntu:22.04
     strategy:

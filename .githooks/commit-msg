@@ -55,8 +55,8 @@ if echo "$CURRENT_BRANCH" | grep -qE "^(${BLOCKED_BRANCHES})$"; then
     echo "Current branch: $CURRENT_BRANCH"
     echo ""
     echo "Development workflow:"
-    echo "  Local:  git worktree add ../codelint-<name> -b feature/<name> origin/main"
-    echo "  Cloud:  git switch -c feature/<name>"
+    echo "  git worktree add ../codelint-<name> -b feature/<name> origin/main"
+    echo "  If worktree add fails: git switch -c feature/<name>"
     echo "  Then:   commit/push and open PR → main"
     echo ""
     exit 1
