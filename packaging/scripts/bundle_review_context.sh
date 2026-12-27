@@ -147,10 +147,10 @@ tar -xzf ${PACKAGE_NAME}.tar.gz
 cd ${PACKAGE_NAME}
 
 ./cpp-review-context scan -p build --snapshot build/review.db
-./cpp-review-context query --snapshot build/review.db --file src/controller.cpp --lines 80:160
+./cpp-review-context lookup --snapshot build/review.db --file src/controller.cpp --lines 80:160
 \`\`\`
 
-The project needs a \`compile_commands.json\`. See the repository docs for query, callers, and diff.
+The project needs a \`compile_commands.json\`. See the repository docs for lookup, callers, and diff.
 
 ## License
 

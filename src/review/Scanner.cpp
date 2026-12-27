@@ -1190,6 +1190,9 @@ bool scanProject(const std::string& CompileDbDir, const std::string& Root,
   if (!Incremental) {
     if (!Store.resetSchema(Error))
       return false;
+  } else if (!Store.prepareSchema(Error)) {
+    // Existing databases keep their rows; this write path adds any missing indexes.
+    return false;
   }
 
   std::map<std::string, CompileUnitRecord> ExistingUnits;

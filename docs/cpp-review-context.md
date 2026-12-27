@@ -24,14 +24,16 @@ The trunk pre-release also publishes `cpp-review-context-Ubuntu22.04-LLVM15.tar.
 cpp-review-context scan -p build --snapshot build/review.db
 
 # Context for a file slice the reviewer is already reading.
-cpp-review-context query --snapshot build/review.db --file src/controller.cpp --lines 80:160
+cpp-review-context lookup --snapshot build/review.db --file src/controller.cpp --lines 80:160
 
 # Several slices, one snapshot open. One JSON object per input line.
-cpp-review-context query --snapshot build/review.db --batch -
+cpp-review-context lookup --snapshot build/review.db --batch -
 
-cpp-review-context inspect 'urn:codelint:cxx:Vehicle::getSpeed()' --snapshot build/review.db
-cpp-review-context callers 'urn:codelint:cxx:Vehicle::getSpeed()' --snapshot build/review.db --limit 5
-cpp-review-context callees 'urn:codelint:cxx:Vehicle::getSpeed()' --snapshot build/review.db
+# Start from a symbol. Short names and omitted URN prefixes are accepted.
+cpp-review-context lookup --snapshot build/review.db --symbol 'Vehicle::getSpeed'
+cpp-review-context inspect 'getSpeed(int)' --snapshot build/review.db
+cpp-review-context callers 'fmt::*vformat*' --snapshot build/review.db --limit 5
+cpp-review-context callees 'Vehicle::getSpeed()' --snapshot build/review.db
 cpp-review-context usages 'urn:codelint:cxx:Vehicle::getSpeed()' --snapshot build/review.db
 
 # Changed lines, plus callers outside the diff.
@@ -39,21 +41,27 @@ cpp-review-context diff --snapshot build/review.db
 cpp-review-context diff --snapshot build/review.db --base origin/main
 ```
 
-`scan` writes a SQLite snapshot and prints counts and gaps. Query commands read that snapshot and do not rerun Clang. Symbol ids are stable URNs such as `urn:codelint:cxx:Vehicle::getSpeed()`. The same URN can appear in more than one compile configuration; pass `--config` when `inspect`, `callers`, `callees`, or `usages` reports that the id is ambiguous. Query results list the CMake targets that contain the symbol. Snapshot format 3 stores the include graph and per-TU facts used by incremental `scan`. A later `scan` reindexes only translation units whose source, include closure, or compile command changed.
+`scan` writes a SQLite snapshot and prints counts and gaps. Lookup commands read that snapshot and do not rerun Clang. `lookup` starts from a file slice or a symbol and returns those symbols plus their direct callers and callees. Function bodies stay out of the result unless `--include-source` is set. `inspect` takes one symbol and returns that symbol with its definition source; it does not walk callers or callees. `callers`, `callees`, and `usages` use the same single-symbol path and add the matching relations.
+
+Stored ids and result fields `id` and `symbol_id` stay full URNs such as `urn:codelint:cxx:Vehicle::getSpeed()`. Lookup input may omit `urn:codelint:` and `c:` / `cxx:`. `Vehicle::getSpeed()`, `getSpeed`, `getSpeed(int)`, and `fmt::*vformat*` all resolve against the same index. When the language prefix is omitted, both C and C++ are searched. File-local symbols and macros still need a distinguishing part, such as `src/local.c:hidden()` or `macro:include/fmt/base.h:FMT_BEGIN_NAMESPACE`. `--config` and `--target` narrow the match.
+
+Resolution strips those optional prefixes, then tries an exact URN, then `qualified_name`, `name`, and a signature fragment. Input that contains `*` or `?` is matched as a glob against the URN body, the qualified name, and the short name. If nothing matched yet, `name` and `qualified_name` are searched as substrings. One URN keeps the previous behavior: `lookup --symbol` still returns callers and callees, and the same URN in several compile configurations still lists every target. `inspect`, `callers`, `callees`, and `usages` still require `--config` when that one URN spans configurations. Several different URNs return a candidate list with `ambiguous: true` and do not expand relations or attach source. `--limit` caps the candidate list. Zero matches remain an unknown-symbol error.
+
+Lookup results list the CMake targets that contain the symbol. Snapshot format 3 stores the include graph and per-TU facts used by incremental `scan`. A later `scan` reindexes only translation units whose source, include closure, or compile command changed, and adds `symbols(name)` and `symbols(qualified_name)` indexes when they are missing.
 
 ## Compile commands
 
-`scan` reads the compilation database as generated. Each command is indexed on its own, including a second command for the same source file. Sources under a `test` or `tests` directory are skipped. The configuration fingerprint drops the source file, `-o`, and dependency-file arguments. Macros, language mode, include order, compiler target, sysroot, and the compile directory stay in the fingerprint, so a relative `-I../include` keeps its meaning. The `-o` path is stored on the compile unit. When that path contains `CMakeFiles/<target>.dir/`, `<target>` is stored as the CMake target, so the same flags compiled into two binaries stay distinguishable. Pass `--target` to `query`, `inspect`, `callers`, `callees`, or `usages` to keep one target.
+`scan` reads the compilation database as generated. Each command is indexed on its own, including a second command for the same source file. Sources under a `test` or `tests` directory are skipped. The configuration fingerprint drops the source file, `-o`, and dependency-file arguments. Macros, language mode, include order, compiler target, sysroot, and the compile directory stay in the fingerprint, so a relative `-I../include` keeps its meaning. The `-o` path is stored on the compile unit. When that path contains `CMakeFiles/<target>.dir/`, `<target>` is stored as the CMake target, so the same flags compiled into two binaries stay distinguishable. Pass `--target` to `lookup`, `inspect`, `callers`, `callees`, or `usages` to keep one target.
 
 If a command does not already pass `-resource-dir`, `scan` adds the resource directory of the linked Clang. An explicit `-resource-dir` is left unchanged. A parse failure is recorded in `gaps` with the first diagnostic, including a missing header.
 
-A function declared in a header and defined in another file keeps both ranges. The definition range covers the function body, so a query on a line inside the body resolves that function. Two definitions that share a USR, such as `main` in separate sample programs, stay separate symbols.
+A function declared in a header and defined in another file keeps both ranges. The definition range covers the function body, so a lookup on a line inside the body resolves that function. Two definitions that share a USR, such as `main` in separate sample programs, stay separate symbols.
 
 Public ids use `urn:codelint:<c|cxx>:...`. C++ names keep `::` qualification and parameter types, C names use the identifier plus parameter types, and internal-linkage or otherwise file-local symbols add the relative path. Macros use `urn:codelint:<lang>:macro:<file>:<name>`. Clang USR values stay inside the index as the merge key.
 
-## Query result
+## Lookup result
 
-A line-range query returns the symbols overlapping those lines, then direct callers and callees:
+A line-range lookup returns the symbols overlapping those lines, then direct callers and callees:
 
 ```json
 {
@@ -83,7 +91,7 @@ A line-range query returns the symbols overlapping those lines, then direct call
 }
 ```
 
-`--include-source` adds the definition text. `--limit` and `--max-bytes` cap how much comes back. `truncated` means more callers or callees exist than were shown. A batch query opens the snapshot once and reuses file fingerprints and source lines. `--limit` defaults to 8; raise it when counting every caller. Query freshness hashes only the files involved in that result. Several query processes can read the same WAL database at once.
+`--include-source` adds the definition text. `--limit` and `--max-bytes` cap how much comes back. `truncated` means more callers, callees, or candidates exist than were shown. A batch lookup opens the snapshot once and reuses file fingerprints and source lines. `--limit` defaults to 8; raise it when counting every caller. Lookup freshness hashes only the files involved in that result. Several lookup processes can read the same WAL database at once.
 
 ## Checking retrieval on libevent
 
@@ -106,6 +114,6 @@ On one macOS ARM64 build with LLVM 21, static libraries, and OpenSSL off, the or
 - Analysis uses the compile commands you pass with `-p`. A header included with different macros is indexed once per distinct command set. The same source compiled into two CMake targets keeps a reference row for each target.
 - `diff` resolves the current tree. Deleted lines stay in the old-side diff and are marked unresolved.
 - A virtual or otherwise dynamic call is reported as `dynamic_call`. No recorded caller does not prove that nothing calls the function.
-- If a source file changed after `scan`, query sets `stale` and omits snippets and source text from the changed file. It does not mix the new file text into the old index. Rescan before trusting references.
+- If a source file changed after `scan`, lookup sets `stale` and omits snippets and source text from the changed file. It does not mix the new file text into the old index. Rescan before trusting references.
 - A translation unit that fails to parse is listed in `gaps`. Those gaps mean the index is incomplete.
 - The tool does not schedule review tasks, rank risk, or check AUTOSAR rules.

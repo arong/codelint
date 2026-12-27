@@ -143,7 +143,7 @@ def run(*args):
     out = subprocess.check_output([tool, *args], text=True)
     return json.loads(out)
 
-query = run("query", "--snapshot", snap, "--file", "src/controller.cpp", "--lines", "2:5")
+query = run("lookup", "--snapshot", snap, "--file", "src/controller.cpp", "--lines", "2:5")
 assert query["stale"] is False
 assert query["complete"] is True
 names = {item["qualified_name"] for item in query["targets"]}
@@ -152,7 +152,7 @@ sigs = {item["signature"] for item in query["callees"]}
 assert "int32_t Vehicle::getSpeed()" in sigs, sigs
 assert "int32_t Vehicle::getSpeed(int)" in sigs, sigs
 
-header = run("query", "--snapshot", snap, "--file", "include/vehicle.h", "--lines", "4:4")
+header = run("lookup", "--snapshot", snap, "--file", "include/vehicle.h", "--lines", "4:4")
 callers = header["callers"]
 assert any(item["file"] == "src/controller.cpp" and item["line"] == 3 for item in callers), callers
 assert all("getSpeed(int)" not in item.get("signature", "") or item["line"] != 3 for item in callers)
@@ -167,7 +167,7 @@ limited = run("callers", speed["id"], "--snapshot", snap, "--limit", "1")
 assert limited["shown"] == 1
 
 batch = subprocess.check_output(
-    [tool, "query", "--snapshot", snap, "--batch", "-"],
+    [tool, "lookup", "--snapshot", snap, "--batch", "-"],
     input='{"id":"a","file":"src/controller.cpp","lines":[2,5]}\n{"id":"b","symbol":"%s"}\n' % speed["id"],
     text=True,
 )
@@ -176,9 +176,76 @@ assert [item["request_id"] for item in lines] == ["a", "b"], lines
 print("full-scan assertions passed")
 PY
 
+note "lookup accepts short names, omitted prefixes, globs, and candidate lists"
+if "$TOOL" query --snapshot "$PROJ/build/review.db" --file src/controller.cpp --lines 2:5 >/dev/null 2>"$WORKDIR/query.err"; then
+  echo "FAIL query command should be gone" >&2
+  fail=1
+else
+  grep -q "unknown command query" "$WORKDIR/query.err"
+fi
+python3 - "$PROJ" "$TOOL" << 'PY'
+import json, sqlite3, subprocess, sys
+proj, tool = sys.argv[1], sys.argv[2]
+snap = proj + "/build/review.db"
+
+def run(*args):
+    return json.loads(subprocess.check_output([tool, *args], text=True))
+
+indexes = {row[1] for row in sqlite3.connect(snap).execute("PRAGMA index_list(symbols)")}
+assert "symbols_name" in indexes, indexes
+assert "symbols_qualified_name" in indexes, indexes
+
+overloads = run("lookup", "--snapshot", snap, "--symbol", "Vehicle::getSpeed", "--limit", "20")
+assert overloads.get("ambiguous") is True, overloads
+assert "callers" not in overloads and "callees" not in overloads, overloads
+ids = {item["id"] for item in overloads["candidates"]}
+assert ids == {"urn:codelint:cxx:Vehicle::getSpeed()", "urn:codelint:cxx:Vehicle::getSpeed(int)"}, overloads
+assert all(item.get("qualified_name") and item.get("signature") and item.get("file") and item.get("line") for item in overloads["candidates"]), overloads
+
+short = run("inspect", "getSpeed", "--snapshot", snap, "--limit", "20")
+assert short.get("ambiguous") is True, short
+assert "source" not in short, short
+assert {item["id"] for item in short["candidates"]} == ids, short
+
+callers = run("callers", "getSpeed", "--snapshot", snap, "--limit", "20")
+assert callers.get("ambiguous") is True, callers
+assert "callers" not in callers, callers
+
+one = run("lookup", "--snapshot", snap, "--symbol", "getSpeed(int)", "--limit", "20")
+assert one.get("ambiguous") is not True, one
+assert [item["id"] for item in one["targets"]] == ["urn:codelint:cxx:Vehicle::getSpeed(int)"], one
+assert "callers" in one and "callees" in one, one
+
+prefixed = run("inspect", "cxx:Vehicle::getSpeed()", "--snapshot", snap)
+assert prefixed["symbol"]["id"] == "urn:codelint:cxx:Vehicle::getSpeed()", prefixed
+assert prefixed.get("source"), prefixed
+plain = run("inspect", "Vehicle::getSpeed()", "--snapshot", snap)
+assert plain["symbol"]["id"] == prefixed["symbol"]["id"], plain
+full = run("inspect", "urn:codelint:cxx:Vehicle::getSpeed()", "--snapshot", snap)
+assert full["symbol"]["id"] == prefixed["symbol"]["id"], full
+
+globbed = run("inspect", "Vehicle::*Speed*", "--snapshot", snap, "--limit", "20")
+assert globbed.get("ambiguous") is True, globbed
+assert {item["id"] for item in globbed["candidates"]} == ids, globbed
+
+unique = run("lookup", "--snapshot", snap, "--symbol", "update", "--limit", "20")
+assert unique.get("ambiguous") is not True, unique
+assert any(item["qualified_name"] == "update" for item in unique["targets"]), unique
+
+batch = subprocess.check_output(
+    [tool, "lookup", "--snapshot", snap, "--batch", "-", "--limit", "20"],
+    input='{"id":"many","symbol":"getSpeed"}\n{"id":"one","symbol":"getSpeed(int)"}\n',
+    text=True,
+)
+rows = [json.loads(line) for line in batch.splitlines() if line.strip()]
+assert rows[0]["request_id"] == "many" and rows[0].get("ambiguous") is True, rows
+assert rows[1]["request_id"] == "one" and rows[1]["targets"][0]["id"].endswith("getSpeed(int)"), rows
+print("lookup name assertions passed")
+PY
+
 # stale snapshot
 printf '\n// changed\n' >> "$PROJ/src/controller.cpp"
-STALE="$("$TOOL" query --snapshot "$PROJ/build/review.db" --file src/controller.cpp --lines 2:5 --include-source)"
+STALE="$("$TOOL" lookup --snapshot "$PROJ/build/review.db" --file src/controller.cpp --lines 2:5 --include-source)"
 python3 -c 'import json,sys; data=json.loads(sys.argv[1]); assert data["stale"] is True; assert data["complete"] is False; assert all(item.get("source","") == "" for item in data["targets"]); assert all("// changed" not in item.get("snippet","") for item in data.get("callers",[])+data.get("callees",[]))' "$STALE"
 
 # missing database
@@ -191,7 +258,7 @@ fi
 
 # corrupt snapshot
 echo 'not-a-database' > "$WORKDIR/bad.db"
-if "$TOOL" query --snapshot "$WORKDIR/bad.db" --file src/a.cpp >/dev/null 2>"$WORKDIR/bad.err"; then
+if "$TOOL" lookup --snapshot "$WORKDIR/bad.db" --file src/a.cpp >/dev/null 2>"$WORKDIR/bad.err"; then
   echo "FAIL corrupt snapshot should fail" >&2
   fail=1
 else
@@ -233,7 +300,7 @@ import json, subprocess, sys
 proj, tool = sys.argv[1], sys.argv[2]
 snap = proj + "/build/review.db"
 query = json.loads(subprocess.check_output(
-    [tool, "query", "--snapshot", snap, "--file", "src/main.c", "--lines", "2:4"], text=True))
+    [tool, "lookup", "--snapshot", snap, "--file", "src/main.c", "--lines", "2:4"], text=True))
 assert any(item["qualified_name"] == "read_speed" for item in query["callees"]), query
 print("c assertions passed")
 PY
@@ -370,18 +437,27 @@ assert {s["id"] for s in mains} == {"urn:codelint:c:sample/alpha.c:main()", "urn
 def run(*args):
     return json.loads(subprocess.check_output([tool, *args], text=True))
 
-body = run("query", "--snapshot", snap_path, "--file", "src/api.c", "--lines", "3:3", "--limit", "20")
+body = run("lookup", "--snapshot", snap_path, "--file", "src/api.c", "--lines", "3:3", "--limit", "20")
 assert any(item["qualified_name"] == "api_add" for item in body["targets"]), body
-header = run("query", "--snapshot", snap_path, "--file", "include/api.h", "--lines", "3:3", "--limit", "20")
+header = run("lookup", "--snapshot", snap_path, "--file", "include/api.h", "--lines", "3:3", "--limit", "20")
 assert any(item["file"] == "src/caller.c" and item["line"] == 3 for item in header["callers"]), header
 defined = run("callers", adds[0]["id"], "--snapshot", snap_path, "--limit", "20")
 assert defined["found"] >= 1, defined
 assert any(item["file"] == "src/caller.c" and item["line"] == 3 for item in defined["callers"]), defined
 
-beta = run("query", "--snapshot", snap_path, "--file", "sample/beta.c", "--lines", "4:4", "--limit", "20")
+beta = run("lookup", "--snapshot", snap_path, "--file", "sample/beta.c", "--lines", "4:4", "--limit", "20")
 assert any(item["qualified_name"] == "main" and item["definition_file"] == "sample/beta.c" for item in beta["targets"]), beta
 assert any(item["qualified_name"] == "helper_b" for item in beta["callees"]), beta
 assert all(item.get("qualified_name") != "helper_a" for item in beta["callees"]), beta
+
+mains_found = run("inspect", "main", "--snapshot", snap_path, "--limit", "20")
+assert mains_found.get("ambiguous") is True, mains_found
+assert {item["id"] for item in mains_found["candidates"]} == {
+    "urn:codelint:c:sample/alpha.c:main()",
+    "urn:codelint:c:sample/beta.c:main()",
+}, mains_found
+local_main = run("inspect", "sample/beta.c:main()", "--snapshot", snap_path)
+assert local_main["symbol"]["id"] == "urn:codelint:c:sample/beta.c:main()", local_main
 print("cmake assertions passed")
 PY
 
@@ -426,7 +502,7 @@ names = {row[0] for row in con.execute("select name from symbols")}
 assert "Counter" in names, names
 assert "operator+=" in names, names
 query = json.loads(subprocess.check_output(
-    [tool, "query", "--snapshot", proj + "/build/review.db", "--file", "src/use.cpp", "--lines", "3:3"],
+    [tool, "lookup", "--snapshot", proj + "/build/review.db", "--file", "src/use.cpp", "--lines", "3:3"],
     text=True))
 assert any(item.get("qualified_name") == "Counter::operator+=" for item in query["callees"]), query
 print("operator assertions passed")
@@ -483,14 +559,22 @@ assert urns == {"urn:codelint:cxx:scale(int)", "urn:codelint:cxx:scale(int,int)"
 def run(*args):
     return json.loads(subprocess.check_output([tool, *args], text=True))
 
-body = run("query", "--snapshot", snap_path, "--file", "src/scale.cpp", "--lines", "3:3", "--limit", "20")
+body = run("lookup", "--snapshot", snap_path, "--file", "src/scale.cpp", "--lines", "3:3", "--limit", "20")
 sigs = {item["signature"] for item in body["targets"]}
 assert "int scale(int)" in sigs, body
 assert "int scale(int, int)" not in sigs, body
-use = run("query", "--snapshot", snap_path, "--file", "src/use.cpp", "--lines", "3:4", "--limit", "20")
+use = run("lookup", "--snapshot", snap_path, "--file", "src/use.cpp", "--lines", "3:4", "--limit", "20")
 callee_sigs = {item["signature"] for item in use["callees"]}
 assert "int scale(int)" in callee_sigs, use
 assert "int scale(int, int)" in callee_sigs, use
+overloads = run("callers", "scale", "--snapshot", snap_path, "--limit", "20")
+assert overloads.get("ambiguous") is True, overloads
+assert {item["id"] for item in overloads["candidates"]} == {
+    "urn:codelint:cxx:scale(int)",
+    "urn:codelint:cxx:scale(int,int)",
+}, overloads
+narrow = run("inspect", "scale(int,int)", "--snapshot", snap_path)
+assert narrow["symbol"]["id"] == "urn:codelint:cxx:scale(int,int)", narrow
 print("cxx cmake assertions passed")
 PY
 
@@ -609,7 +693,7 @@ python3 - "$WORKDIR/old.json" << 'PY'
 import json, sys
 json.dump({"format": 1, "snapshot_id": "old", "root": "/tmp"}, open(sys.argv[1], "w"))
 PY
-if "$TOOL" query --snapshot "$WORKDIR/old.json" --file src/api.c --lines 3:3 >/dev/null 2>"$WORKDIR/old.err"; then
+if "$TOOL" lookup --snapshot "$WORKDIR/old.json" --file src/api.c --lines 3:3 >/dev/null 2>"$WORKDIR/old.err"; then
   echo "FAIL old snapshot format should require a rescan" >&2
   fail=1
 else
@@ -660,13 +744,13 @@ import json, subprocess, sys, time
 proj, tool = sys.argv[1], sys.argv[2]
 snap = proj + "/build/review.db"
 single = json.loads(subprocess.check_output(
-    [tool, "query", "--snapshot", snap, "--file", "src/api.c", "--lines", "3:3", "--limit", "20"],
+    [tool, "lookup", "--snapshot", snap, "--file", "src/api.c", "--lines", "3:3", "--limit", "20"],
     text=True))
 req = [{"id": str(i), "file": "src/api.c", "lines": [3, 3]} for i in range(80)]
 stdin = "".join(json.dumps(item) + "\n" for item in req)
 start = time.monotonic()
 out = subprocess.check_output(
-    [tool, "query", "--snapshot", snap, "--batch", "-", "--limit", "20"],
+    [tool, "lookup", "--snapshot", snap, "--batch", "-", "--limit", "20"],
     input=stdin, text=True)
 elapsed = time.monotonic() - start
 rows = [json.loads(line) for line in out.splitlines() if line.strip()]
@@ -767,12 +851,15 @@ EOF
 write_db "$URN" "$CC" "-std=c11" src/local.c
 "$TOOL" scan -p "$URN/build" --snapshot "$URN/build/review.db" --root "$URN" > /dev/null
 python3 - "$URN" "$TOOL" << 'PY'
-import sqlite3, subprocess, sys
+import json, sqlite3, subprocess, sys
 proj, tool = sys.argv[1], sys.argv[2]
 con = sqlite3.connect(proj + "/build/review.db")
 rows = {name: urn for urn, name in con.execute("select urn, name from symbols")}
 assert rows["visible"] == "urn:codelint:c:visible()", rows
 assert rows["hidden"] == "urn:codelint:c:src/local.c:hidden()", rows
+hidden = json.loads(subprocess.check_output(
+    [tool, "inspect", "src/local.c:hidden()", "--snapshot", proj + "/build/review.db"], text=True))
+assert hidden["symbol"]["id"] == rows["hidden"], hidden
 subprocess.check_call([tool, "scan", "-p", proj + "/build", "--snapshot", proj + "/build/review.db", "--root", proj], stdout=subprocess.DEVNULL)
 con = sqlite3.connect(proj + "/build/review.db")
 again = {name: urn for urn, name in con.execute("select urn, name from symbols")}
@@ -875,7 +962,7 @@ python3 - "$INC" "$TOOL" << 'PY'
 import json, subprocess, sys
 proj, tool = sys.argv[1], sys.argv[2]
 snap = proj + "/build/review.db"
-cmd = [tool, "query", "--snapshot", snap, "--file", "src/left.c", "--lines", "2:2", "--limit", "20"]
+cmd = [tool, "lookup", "--snapshot", snap, "--file", "src/left.c", "--lines", "2:2", "--limit", "20"]
 procs = [subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
 rows = []
 for proc in procs:
