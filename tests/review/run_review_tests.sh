@@ -1103,7 +1103,7 @@ assert len(rows) == 2, rows
 assert {s["definition_file"] for s in rows} == {"src/cli.c", "src/server.c"}, rows
 assert len({s["id"] for s in rows}) == 2, rows
 schema = con.execute("select value from meta where key='schema_version'").fetchone()[0]
-assert schema == "3", schema
+assert schema == "4", schema
 
 def run(*args):
     return json.loads(subprocess.check_output([tool, *args], text=True))
@@ -1178,6 +1178,57 @@ body = json.loads(subprocess.check_output(
     text=True))
 assert any(item["qualified_name"] == "exported" for item in body["targets"]), body
 print("declaration line assertions passed")
+PY
+
+note "declaration-site type mentions stay out of merged refs"
+OWN="$WORKDIR/ownerrefs"
+mkdir -p "$OWN/include" "$OWN/src"
+cat > "$OWN/include/item.h" << 'EOF'
+#pragma once
+typedef struct ItemRec {
+  int value;
+} Item;
+int take(Item *item);
+EOF
+cat > "$OWN/src/use.c" << 'EOF'
+#include "item.h"
+int take(Item *item) {
+  return item ? item->value : 0;
+}
+int use_item(void) {
+  Item item;
+  item.value = 1;
+  return take(&item);
+}
+EOF
+cat > "$OWN/src/other.c" << 'EOF'
+#include "item.h"
+int other(void) { return 0; }
+EOF
+write_db "$OWN" "$CC" "-std=c11" src/use.c src/other.c
+"$TOOL" scan -p "$OWN/build" --snapshot "$OWN/build/review.db" --root "$OWN" > "$OWN/scan.json"
+python3 - "$OWN" "$TOOL" << 'PY'
+import json, sqlite3, subprocess, sys
+proj, tool = sys.argv[1], sys.argv[2]
+con = sqlite3.connect(proj + "/build/review.db")
+blank = con.execute("select count(*) from refs where from_urn is null or from_urn=''").fetchone()[0]
+assert blank == 0, blank
+sig_line = con.execute(
+    "select line from symbols where name='take' and file='include/item.h'"
+).fetchone()[0]
+body_line = 6
+
+def run(*args):
+    return json.loads(subprocess.check_output([tool, *args], text=True))
+
+take = run("inspect", "take", "--snapshot", proj + "/build/review.db")
+assert "Item" in take["symbol"]["signature"], take
+usages = run("usages", "Item", "--snapshot", proj + "/build/review.db", "--limit", "20")
+assert any(item["file"] == "src/use.c" and item["line"] == body_line for item in usages["usages"]), usages
+assert all(not (item["file"] == "include/item.h" and item["line"] == sig_line) for item in usages["usages"]), usages
+body_hits = [item for item in usages["usages"] if item["file"] == "src/use.c" and item["line"] == body_line]
+assert len(body_hits) == 1, usages
+print("owner ref assertions passed")
 PY
 
 note "test directory is not scanned"
