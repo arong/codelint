@@ -41,6 +41,8 @@ public:
                           std::vector<SymbolRecord>& Out) const;
   bool findSymbolById(int64_t Id, SymbolRecord& Out) const;
   bool symbolRowId(const std::string& Urn, const std::string& Config, int64_t& Id) const;
+  bool symbolTargets(int64_t SymbolId, std::vector<std::string>& Targets) const;
+  bool tuTarget(int64_t TuId, std::string& Target) const;
   bool refsTo(const std::vector<int64_t>& SymbolIds, const std::vector<std::string>& Kinds,
               std::vector<ReferenceRecord>& Out) const;
   bool refsFrom(const std::vector<int64_t>& SymbolIds, const std::vector<std::string>& Kinds,

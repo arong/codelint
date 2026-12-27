@@ -188,6 +188,8 @@ CREATE TABLE IF NOT EXISTS compile_units (
   file TEXT NOT NULL,
   config TEXT NOT NULL,
   command_fingerprint TEXT NOT NULL,
+  output TEXT NOT NULL,
+  target TEXT NOT NULL,
   UNIQUE(file, config, command_fingerprint)
 );
 CREATE TABLE IF NOT EXISTS includes (
@@ -275,6 +277,7 @@ CREATE INDEX IF NOT EXISTS refs_tu ON refs(tu_id);
 CREATE INDEX IF NOT EXISTS symbol_tus_tu ON symbol_tus(tu_id);
 CREATE INDEX IF NOT EXISTS tu_symbols_tu ON tu_symbols(tu_id);
 CREATE INDEX IF NOT EXISTS tu_refs_tu ON tu_refs(tu_id);
+CREATE INDEX IF NOT EXISTS compile_units_target ON compile_units(target);
 )SQL";
   return exec(Sql, Error);
 }
@@ -307,6 +310,8 @@ bool IndexStore::readMeta(Snapshot& Snap, std::string& Error) const {
     std::string Value = columnText(Stmt, 1);
     if (Key == "format")
       Snap.Format = std::stoi(Value);
+    else if (Key == "schema_version")
+      Snap.SchemaVersion = std::stoi(Value);
     else if (Key == "snapshot_id")
       Snap.SnapshotId = Value;
     else if (Key == "root")
@@ -321,6 +326,10 @@ bool IndexStore::readMeta(Snapshot& Snap, std::string& Error) const {
   sqlite3_finalize(Stmt);
   if (Snap.Format != kSnapshotFormat) {
     Error = "unsupported snapshot format; rescan the project";
+    return false;
+  }
+  if (Snap.SchemaVersion != kSchemaVersion) {
+    Error = "unsupported snapshot schema; rescan the project";
     return false;
   }
   if (Snap.SnapshotId.empty() || Snap.Root.empty()) {
@@ -352,8 +361,10 @@ bool IndexStore::loadFiles(std::vector<FileRecord>& Files, std::string& Error) c
 bool IndexStore::loadCompileUnits(std::vector<CompileUnitRecord>& Units, std::string& Error) const {
   Units.clear();
   sqlite3_stmt* Stmt = nullptr;
-  if (sqlite3_prepare_v2(Db, "SELECT id, file, config, command_fingerprint FROM compile_units", -1,
-                         &Stmt, nullptr) != SQLITE_OK) {
+  if (sqlite3_prepare_v2(Db,
+                         "SELECT id, file, config, command_fingerprint, output, target "
+                         "FROM compile_units",
+                         -1, &Stmt, nullptr) != SQLITE_OK) {
     Error = "cannot read compile units";
     return false;
   }
@@ -363,6 +374,8 @@ bool IndexStore::loadCompileUnits(std::vector<CompileUnitRecord>& Units, std::st
     Unit.File = columnText(Stmt, 1);
     Unit.Config = columnText(Stmt, 2);
     Unit.CommandFingerprint = columnText(Stmt, 3);
+    Unit.Output = columnText(Stmt, 4);
+    Unit.Target = columnText(Stmt, 5);
     Units.push_back(std::move(Unit));
   }
   sqlite3_finalize(Stmt);
@@ -586,6 +599,36 @@ bool IndexStore::findSymbolById(int64_t Id, SymbolRecord& Out) const {
   return Found;
 }
 
+bool IndexStore::symbolTargets(int64_t SymbolId, std::vector<std::string>& Targets) const {
+  Targets.clear();
+  sqlite3_stmt* Stmt = nullptr;
+  if (sqlite3_prepare_v2(Db,
+                         "SELECT DISTINCT u.target FROM symbol_tus s "
+                         "JOIN compile_units u ON u.id = s.tu_id "
+                         "WHERE s.symbol_id=? AND u.target != '' ORDER BY u.target",
+                         -1, &Stmt, nullptr) != SQLITE_OK)
+    return false;
+  sqlite3_bind_int64(Stmt, 1, SymbolId);
+  while (sqlite3_step(Stmt) == SQLITE_ROW)
+    Targets.push_back(columnText(Stmt, 0));
+  sqlite3_finalize(Stmt);
+  return true;
+}
+
+bool IndexStore::tuTarget(int64_t TuId, std::string& Target) const {
+  Target.clear();
+  sqlite3_stmt* Stmt = nullptr;
+  if (sqlite3_prepare_v2(Db, "SELECT target FROM compile_units WHERE id=?", -1, &Stmt, nullptr) !=
+      SQLITE_OK)
+    return false;
+  sqlite3_bind_int64(Stmt, 1, TuId);
+  bool Found = sqlite3_step(Stmt) == SQLITE_ROW;
+  if (Found)
+    Target = columnText(Stmt, 0);
+  sqlite3_finalize(Stmt);
+  return Found;
+}
+
 bool IndexStore::symbolRowId(const std::string& Urn, const std::string& Config, int64_t& Id) const {
   sqlite3_stmt* Stmt = nullptr;
   if (sqlite3_prepare_v2(Db, "SELECT id FROM symbols WHERE urn=? AND config=?", -1, &Stmt,
@@ -766,8 +809,8 @@ bool IndexStore::replaceTu(const TuFact& Fact, std::string& Error) {
   }
   sqlite3_stmt* Stmt = nullptr;
   if (sqlite3_prepare_v2(Db,
-                         "INSERT INTO compile_units(id, file, config, command_fingerprint) "
-                         "VALUES(?,?,?,?)",
+                         "INSERT INTO compile_units(id, file, config, command_fingerprint, output, "
+                         "target) VALUES(?,?,?,?,?,?)",
                          -1, &Stmt, nullptr) != SQLITE_OK) {
     Error = "cannot write compile unit";
     return false;
@@ -779,6 +822,8 @@ bool IndexStore::replaceTu(const TuFact& Fact, std::string& Error) {
   bindText(Stmt, 2, Fact.Unit.File);
   bindText(Stmt, 3, Fact.Unit.Config);
   bindText(Stmt, 4, Fact.Unit.CommandFingerprint);
+  bindText(Stmt, 5, Fact.Unit.Output);
+  bindText(Stmt, 6, Fact.Unit.Target);
   bool Ok = sqlite3_step(Stmt) == SQLITE_DONE;
   sqlite3_finalize(Stmt);
   if (!Ok) {

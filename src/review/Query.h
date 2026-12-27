@@ -20,6 +20,7 @@ struct QueryRequest {
   unsigned EndLine = 0;
   std::string SymbolId;
   std::string Config;
+  std::string Target;
   bool IncludeSource = false;
 };
 
@@ -60,7 +61,7 @@ llvm::json::Object queryContext(IndexStore& Store, const Snapshot& Snap, QueryCa
 llvm::json::Object symbolView(IndexStore& Store, const Snapshot& Snap, QueryCache& Cache,
                               const std::string& SymbolId, llvm::StringRef Relation,
                               const QueryBudget& Budget, const std::string& Config,
-                              std::string& Error);
+                              const std::string& Target, std::string& Error);
 
 // Attach diff hunks and the current-tree context for each changed range.
 llvm::json::Object diffContext(IndexStore& Store, const Snapshot& Snap, QueryCache& Cache,

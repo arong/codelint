@@ -70,19 +70,49 @@ std::string rangeText(const std::vector<std::string>& Lines, unsigned Begin, uns
   return Out;
 }
 
-llvm::json::Object symbolJson(const SymbolRecord& Sym) {
-  return llvm::json::Object{{"id", Sym.Id},
-                            {"name", Sym.Name},
-                            {"qualified_name", Sym.QualifiedName},
-                            {"kind", Sym.Kind},
-                            {"signature", Sym.Signature},
-                            {"config", Sym.Config},
-                            {"file", Sym.File},
-                            {"line", static_cast<int64_t>(Sym.Line)},
-                            {"end_line", static_cast<int64_t>(Sym.EndLine)},
-                            {"definition_file", Sym.DefFile},
-                            {"definition_line", static_cast<int64_t>(Sym.DefLine)},
-                            {"definition_end_line", static_cast<int64_t>(Sym.DefEndLine)}};
+llvm::json::Object symbolJson(IndexStore& Store, const SymbolRecord& Sym) {
+  llvm::json::Object Obj{{"id", Sym.Id},
+                         {"name", Sym.Name},
+                         {"qualified_name", Sym.QualifiedName},
+                         {"kind", Sym.Kind},
+                         {"signature", Sym.Signature},
+                         {"config", Sym.Config},
+                         {"file", Sym.File},
+                         {"line", static_cast<int64_t>(Sym.Line)},
+                         {"end_line", static_cast<int64_t>(Sym.EndLine)},
+                         {"definition_file", Sym.DefFile},
+                         {"definition_line", static_cast<int64_t>(Sym.DefLine)},
+                         {"definition_end_line", static_cast<int64_t>(Sym.DefEndLine)}};
+  int64_t Row = 0;
+  llvm::json::Array Targets;
+  if (Store.symbolRowId(Sym.Id, Sym.Config, Row)) {
+    std::vector<std::string> Names;
+    if (Store.symbolTargets(Row, Names)) {
+      for (const std::string& Name : Names)
+        Targets.push_back(Name);
+    }
+  }
+  Obj["targets"] = std::move(Targets);
+  return Obj;
+}
+
+bool symbolHasTarget(IndexStore& Store, const SymbolRecord& Sym, const std::string& Target) {
+  if (Target.empty())
+    return true;
+  int64_t Row = 0;
+  if (!Store.symbolRowId(Sym.Id, Sym.Config, Row))
+    return false;
+  std::vector<std::string> Names;
+  if (!Store.symbolTargets(Row, Names))
+    return false;
+  return std::find(Names.begin(), Names.end(), Target) != Names.end();
+}
+
+bool refInTarget(IndexStore& Store, const ReferenceRecord& Ref, const std::string& Target) {
+  if (Target.empty())
+    return true;
+  std::string Name;
+  return Store.tuTarget(Ref.TuId, Name) && Name == Target;
 }
 
 const SymbolRecord* matchPeer(const std::vector<SymbolRecord>& Symbols, const std::string& Config) {
@@ -106,6 +136,9 @@ llvm::json::Object usageJson(IndexStore& Store, QueryCache& Cache, const Referen
   const SymbolRecord* Peer = matchPeer(Peers, Ref.Config);
   llvm::json::Object Obj;
   Obj["kind"] = Ref.Kind;
+  std::string RefTarget;
+  if (Store.tuTarget(Ref.TuId, RefTarget) && !RefTarget.empty())
+    Obj["target"] = RefTarget;
   Obj["file"] = Ref.File;
   Obj["line"] = static_cast<int64_t>(Ref.Line);
   Obj["column"] = static_cast<int64_t>(Ref.Column);
@@ -288,6 +321,19 @@ llvm::json::Object queryContext(IndexStore& Store, const Snapshot& Snap, QueryCa
     Store.findSymbolsInRange(Rel, Request.StartLine, End, Targets);
   }
 
+  if (!Request.Target.empty()) {
+    std::vector<SymbolRecord> Kept;
+    for (const SymbolRecord& Sym : Targets) {
+      if (symbolHasTarget(Store, Sym, Request.Target))
+        Kept.push_back(Sym);
+    }
+    Targets.swap(Kept);
+    if (Targets.empty()) {
+      Error = "no symbol in target " + Request.Target;
+      return {};
+    }
+  }
+
   for (const SymbolRecord& Sym : Targets) {
     Cache.watch(Sym.File);
     if (!Sym.DefFile.empty())
@@ -298,7 +344,7 @@ llvm::json::Object queryContext(IndexStore& Store, const Snapshot& Snap, QueryCa
   collectIds(Store, Targets, TargetIds);
   llvm::json::Array TargetJson;
   for (const SymbolRecord& Sym : Targets) {
-    llvm::json::Object Item = symbolJson(Sym);
+    llvm::json::Object Item = symbolJson(Store, Sym);
     if (Request.IncludeSource) {
       std::string File = Sym.DefFile.empty() ? Sym.File : Sym.DefFile;
       unsigned Begin = Sym.DefFile.empty() ? Sym.Line : Sym.DefLine;
@@ -321,12 +367,21 @@ llvm::json::Object queryContext(IndexStore& Store, const Snapshot& Snap, QueryCa
   std::set<std::string> SeenCaller;
   std::set<std::string> SeenCallee;
   for (const ReferenceRecord& Ref : ToRefs) {
-    std::string Key = Ref.FromId + "@" + Ref.File + ":" + std::to_string(Ref.Line);
+    if (!refInTarget(Store, Ref, Request.Target))
+      continue;
+    std::string RefTarget;
+    Store.tuTarget(Ref.TuId, RefTarget);
+    std::string Key =
+        Ref.FromId + "@" + Ref.File + ":" + std::to_string(Ref.Line) + "@" + RefTarget;
     if (SeenCaller.insert(Key).second)
       Callers.push_back(Ref);
   }
   for (const ReferenceRecord& Ref : FromRefs) {
-    std::string Key = Ref.ToId + "@" + Ref.File + ":" + std::to_string(Ref.Line);
+    if (!refInTarget(Store, Ref, Request.Target))
+      continue;
+    std::string RefTarget;
+    Store.tuTarget(Ref.TuId, RefTarget);
+    std::string Key = Ref.ToId + "@" + Ref.File + ":" + std::to_string(Ref.Line) + "@" + RefTarget;
     if (SeenCallee.insert(Key).second)
       Callees.push_back(Ref);
   }
@@ -374,11 +429,20 @@ llvm::json::Object queryContext(IndexStore& Store, const Snapshot& Snap, QueryCa
 llvm::json::Object symbolView(IndexStore& Store, const Snapshot& Snap, QueryCache& Cache,
                               const std::string& SymbolId, llvm::StringRef Relation,
                               const QueryBudget& Budget, const std::string& Config,
-                              std::string& Error) {
+                              const std::string& Target, std::string& Error) {
   std::vector<SymbolRecord> Matches;
   Store.findSymbolsByUrn(SymbolId, Config, Matches);
+  if (!Target.empty()) {
+    std::vector<SymbolRecord> Kept;
+    for (const SymbolRecord& Sym : Matches) {
+      if (symbolHasTarget(Store, Sym, Target))
+        Kept.push_back(Sym);
+    }
+    Matches.swap(Kept);
+  }
   if (Matches.empty()) {
-    Error = "unknown symbol id " + SymbolId;
+    Error = Target.empty() ? "unknown symbol id " + SymbolId
+                           : "unknown symbol id " + SymbolId + " in target " + Target;
     return {};
   }
   if (Matches.size() > 1 && Config.empty()) {
@@ -393,7 +457,7 @@ llvm::json::Object symbolView(IndexStore& Store, const Snapshot& Snap, QueryCach
   llvm::json::Object Out;
   if (Relation == "inspect")
     addCoverage(Out, Store, Snap, Cache);
-  Out["symbol"] = symbolJson(Sym);
+  Out["symbol"] = symbolJson(Store, Sym);
   std::string File = Sym.DefFile.empty() ? Sym.File : Sym.DefFile;
   unsigned Begin = Sym.DefFile.empty() ? Sym.Line : Sym.DefLine;
   unsigned End = Sym.DefFile.empty() ? Sym.EndLine : Sym.DefEndLine;
@@ -409,12 +473,17 @@ llvm::json::Object symbolView(IndexStore& Store, const Snapshot& Snap, QueryCach
   std::vector<int64_t> Ids;
   collectIds(Store, {Sym}, Ids);
   std::vector<ReferenceRecord> Hits;
+  std::vector<ReferenceRecord> Found;
   if (Relation == "callers")
-    Store.refsTo(Ids, {"call", "dynamic_call"}, Hits);
+    Store.refsTo(Ids, {"call", "dynamic_call"}, Found);
   else if (Relation == "callees")
-    Store.refsFrom(Ids, {"call", "dynamic_call"}, Hits);
+    Store.refsFrom(Ids, {"call", "dynamic_call"}, Found);
   else if (Relation == "usages")
-    Store.refsTo(Ids, {}, Hits);
+    Store.refsTo(Ids, {}, Found);
+  for (const ReferenceRecord& Ref : Found) {
+    if (refInTarget(Store, Ref, Target))
+      Hits.push_back(Ref);
+  }
   for (const ReferenceRecord& Ref : Hits)
     Cache.watch(Ref.File);
   addCoverage(Out, Store, Snap, Cache);

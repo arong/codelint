@@ -9,7 +9,7 @@ namespace codelint {
 namespace review {
 
 constexpr int kSnapshotFormat = 3;
-constexpr int kSchemaVersion = 1;
+constexpr int kSchemaVersion = 2;
 
 struct FileRecord {
   std::string Path;
@@ -90,6 +90,8 @@ struct CompileUnitRecord {
   std::string File;
   std::string Config;
   std::string CommandFingerprint;
+  std::string Output;
+  std::string Target;
 };
 
 struct TuFact {
@@ -102,6 +104,7 @@ struct TuFact {
 
 struct Snapshot {
   int Format = kSnapshotFormat;
+  int SchemaVersion = 0;
   std::string SnapshotId;
   std::string Root;
   std::string CompileDb;

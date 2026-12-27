@@ -39,11 +39,11 @@ cpp-review-context diff --snapshot build/review.db
 cpp-review-context diff --snapshot build/review.db --base origin/main
 ```
 
-`scan` writes a SQLite snapshot and prints counts and gaps. Query commands read that snapshot and do not rerun Clang. Symbol ids are stable URNs such as `urn:codelint:cxx:Vehicle::getSpeed()`. The same URN can appear in more than one compile configuration; pass `--config` when `inspect`, `callers`, `callees`, or `usages` reports that the id is ambiguous. Snapshot format 3 stores the include graph and per-TU facts used by incremental `scan`. A later `scan` reindexes only translation units whose source, include closure, or compile command changed.
+`scan` writes a SQLite snapshot and prints counts and gaps. Query commands read that snapshot and do not rerun Clang. Symbol ids are stable URNs such as `urn:codelint:cxx:Vehicle::getSpeed()`. The same URN can appear in more than one compile configuration; pass `--config` when `inspect`, `callers`, `callees`, or `usages` reports that the id is ambiguous. Query results list the CMake targets that contain the symbol. Snapshot format 3 stores the include graph and per-TU facts used by incremental `scan`. A later `scan` reindexes only translation units whose source, include closure, or compile command changed.
 
 ## Compile commands
 
-`scan` reads the compilation database as generated. Each command is indexed on its own, including a second command for the same source file. The configuration fingerprint drops the source file, `-o`, and dependency-file arguments. Macros, language mode, include order, target, sysroot, and the compile directory stay in the fingerprint, so a relative `-I../include` keeps its meaning.
+`scan` reads the compilation database as generated. Each command is indexed on its own, including a second command for the same source file. Sources under a `test` or `tests` directory are skipped. The configuration fingerprint drops the source file, `-o`, and dependency-file arguments. Macros, language mode, include order, compiler target, sysroot, and the compile directory stay in the fingerprint, so a relative `-I../include` keeps its meaning. The `-o` path is stored on the compile unit. When that path contains `CMakeFiles/<target>.dir/`, `<target>` is stored as the CMake target, so the same flags compiled into two binaries stay distinguishable. Pass `--target` to `query`, `inspect`, `callers`, `callees`, or `usages` to keep one target.
 
 If a command does not already pass `-resource-dir`, `scan` adds the resource directory of the linked Clang. An explicit `-resource-dir` is left unchanged. A parse failure is recorded in `gaps` with the first diagnostic, including a missing header.
 
@@ -103,7 +103,7 @@ On one macOS ARM64 build with LLVM 21, static libraries, and OpenSSL off, the or
 
 ## Limits
 
-- Analysis uses the compile commands you pass with `-p`. A header included with different macros is indexed once per distinct command set.
+- Analysis uses the compile commands you pass with `-p`. A header included with different macros is indexed once per distinct command set. The same source compiled into two CMake targets keeps a reference row for each target.
 - `diff` resolves the current tree. Deleted lines stay in the old-side diff and are marked unresolved.
 - A virtual or otherwise dynamic call is reported as `dynamic_call`. No recorded caller does not prove that nothing calls the function.
 - If a source file changed after `scan`, query sets `stale` and omits snippets and source text from the changed file. It does not mix the new file text into the old index. Rescan before trusting references.

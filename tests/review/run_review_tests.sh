@@ -780,6 +780,96 @@ assert again == rows, (rows, again)
 print("urn assertions passed")
 PY
 
+note "anonymous C tags get stable URNs"
+ANON="$WORKDIR/anon"
+mkdir -p "$ANON/src"
+cat > "$ANON/src/api.c" << 'EOF'
+typedef enum { tag_one = 1 } tag_kind;
+typedef struct { int value; } tag_box;
+enum { tag_error = -1 };
+int read_tag(void) { return tag_one; }
+EOF
+write_db "$ANON" "$CC" "-std=c11" src/api.c
+"$TOOL" scan -p "$ANON/build" --snapshot "$ANON/build/review.db" --root "$ANON" > /dev/null
+python3 - "$ANON" << 'PY'
+import sqlite3, sys
+proj = sys.argv[1]
+con = sqlite3.connect(proj + "/build/review.db")
+rows = list(con.execute("select urn, name, kind from symbols"))
+types = {name: urn for urn, name, kind in rows if kind == "type"}
+assert types["tag_kind"] == "urn:codelint:c:tag_kind", rows
+assert types["tag_box"] == "urn:codelint:c:tag_box", rows
+assert any(name == "tag_kind" and kind == "enum" and urn.startswith("urn:codelint:c:src/api.c:enum@") for urn, name, kind in rows), rows
+assert any(name == "tag_box" and kind == "struct" and urn.startswith("urn:codelint:c:src/api.c:struct@") for urn, name, kind in rows), rows
+assert any(urn == "urn:codelint:c:tag_box.value" for urn, name, kind in rows), rows
+anon = [urn for urn, name, kind in rows if kind == "enum" and name == ""]
+assert anon and all(urn.startswith("urn:codelint:c:src/api.c:enum@") for urn in anon), rows
+print("anonymous tag assertions passed")
+PY
+
+note "same flags compiled into two CMake targets"
+TGT="$WORKDIR/targets"
+mkdir -p "$TGT/src"
+cat > "$TGT/src/shared.c" << 'EOF'
+int shared_value(void) { return 4; }
+int use_shared(void) { return shared_value(); }
+EOF
+cat > "$TGT/commands.json" << EOF
+{
+  "compiler": "$CC",
+  "commands": [
+    {"file": "src/shared.c", "std": "-std=c11", "output": "CMakeFiles/alpha.dir/src/shared.c.o"},
+    {"file": "src/shared.c", "std": "-std=c11", "output": "CMakeFiles/beta.dir/src/shared.c.o"}
+  ]
+}
+EOF
+write_cmake_db "$TGT" "$TGT/commands.json"
+"$TOOL" scan -p "$TGT/build" --snapshot "$TGT/build/review.db" --root "$TGT" > "$TGT/scan.json"
+python3 - "$TGT" "$TOOL" << 'PY'
+import json, sqlite3, subprocess, sys
+proj, tool = sys.argv[1], sys.argv[2]
+con = sqlite3.connect(proj + "/build/review.db")
+units = list(con.execute("select file, config, target, output from compile_units order by target"))
+assert [row[2] for row in units] == ["alpha", "beta"], units
+assert len({row[1] for row in units}) == 1, units
+assert units[0][3].endswith("CMakeFiles/alpha.dir/src/shared.c.o"), units
+urn = con.execute("select urn from symbols where name='shared_value'").fetchone()[0]
+inspected = json.loads(subprocess.check_output(
+    [tool, "inspect", urn, "--snapshot", proj + "/build/review.db"], text=True))
+assert inspected["symbol"]["targets"] == ["alpha", "beta"], inspected
+callers = json.loads(subprocess.check_output(
+    [tool, "callers", urn, "--target", "beta", "--snapshot", proj + "/build/review.db", "--limit", "20"],
+    text=True))
+assert callers["callers"] and all(item.get("target") == "beta" for item in callers["callers"]), callers
+print("target assertions passed")
+PY
+
+note "test directory is not scanned"
+SKIP="$WORKDIR/skiptest"
+mkdir -p "$SKIP/src" "$SKIP/test"
+cat > "$SKIP/src/lib.c" << 'EOF'
+int lib_value(void) { return 1; }
+EOF
+cat > "$SKIP/test/lib_test.c" << 'EOF'
+int lib_value(void);
+int main(void) { return lib_value() == 1 ? 0 : 1; }
+EOF
+write_db "$SKIP" "$CC" "-std=c11" src/lib.c test/lib_test.c
+"$TOOL" scan -p "$SKIP/build" --snapshot "$SKIP/build/review.db" --root "$SKIP" > "$SKIP/scan.json"
+python3 - "$SKIP" << 'PY'
+import json, sqlite3, sys
+proj = sys.argv[1]
+scan = json.load(open(proj + "/scan.json"))
+assert scan["translation_units"] == 1, scan
+con = sqlite3.connect(proj + "/build/review.db")
+files = [row[0] for row in con.execute("select file from compile_units")]
+assert files == ["src/lib.c"], files
+names = {row[0] for row in con.execute("select name from symbols")}
+assert "lib_value" in names, names
+assert "main" not in names, names
+print("test directory skip assertions passed")
+PY
+
 note "concurrent read-only queries"
 python3 - "$INC" "$TOOL" << 'PY'
 import json, subprocess, sys

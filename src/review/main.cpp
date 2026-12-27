@@ -21,8 +21,9 @@ void usage() {
          "[--include-source]\n"
       << "  cpp-review-context query --snapshot <file> --symbol <urn>\n"
       << "  cpp-review-context query --snapshot <file> --batch -\n"
-      << "  cpp-review-context inspect <urn> --snapshot <file>\n"
-      << "  cpp-review-context usages|callers|callees <urn> --snapshot <file> [--limit N]\n"
+      << "  cpp-review-context inspect <urn> --snapshot <file> [--config <id>] [--target <name>]\n"
+      << "  cpp-review-context usages|callers|callees <urn> --snapshot <file> [--limit N] "
+         "[--target <name>]\n"
       << "  cpp-review-context diff --snapshot <file> [--base <rev>]\n";
 }
 
@@ -72,6 +73,7 @@ int main(int argc, char** argv) {
   std::string Batch;
   std::string Base;
   std::string Config;
+  std::string Target;
   bool IncludeSource = false;
   unsigned Limit = 8;
   unsigned MaxBytes = 12000;
@@ -106,6 +108,9 @@ int main(int argc, char** argv) {
         return fail(Error);
     } else if (Arg == "--config") {
       if (!takeValue(I, argc, argv, Config, Error))
+        return fail(Error);
+    } else if (Arg == "--target") {
+      if (!takeValue(I, argc, argv, Target, Error))
         return fail(Error);
     } else if (Arg == "--limit") {
       std::string Value;
@@ -194,6 +199,8 @@ int main(int argc, char** argv) {
           Req.IncludeSource = *Source;
         if (auto Cfg = Obj->getString("config"))
           Req.Config = Cfg->str();
+        if (auto TargetName = Obj->getString("target"))
+          Req.Target = TargetName->str();
         if (const llvm::json::Array* Range = Obj->getArray("lines")) {
           if (Range->size() == 2) {
             if (auto A = (*Range)[0].getAsInteger())
@@ -216,6 +223,7 @@ int main(int argc, char** argv) {
     Req.File = File;
     Req.SymbolId = Symbol.empty() ? Positional : Symbol;
     Req.Config = Config;
+    Req.Target = Target;
     Req.IncludeSource = IncludeSource;
     if (!Lines.empty()) {
       auto Colon = Lines.find(':');
@@ -237,8 +245,8 @@ int main(int argc, char** argv) {
     if (Positional.empty())
       return fail(Command + " requires a symbol id");
     std::string Error;
-    llvm::json::Object Result = codelint::review::symbolView(Store, Snap, Cache, Positional,
-                                                             Command, Budget, Config, Error);
+    llvm::json::Object Result = codelint::review::symbolView(
+        Store, Snap, Cache, Positional, Command, Budget, Config, Target, Error);
     if (!Error.empty())
       return fail(Error);
     printJson(std::move(Result));

@@ -11,6 +11,7 @@
 #include "clang/AST/DeclTemplate.h"
 #include "clang/AST/Type.h"
 #include "clang/Basic/Linkage.h"
+#include "clang/Basic/SourceManager.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -64,8 +65,13 @@ std::string qualifiedName(const clang::NamedDecl* ND, bool Cxx, clang::ASTContex
     return {};
   if (const auto* Field = llvm::dyn_cast<clang::FieldDecl>(ND)) {
     std::string Parent;
-    if (const auto* Record = llvm::dyn_cast<clang::RecordDecl>(Field->getParent()))
+    if (const auto* Record = llvm::dyn_cast<clang::RecordDecl>(Field->getParent())) {
       Parent = Cxx ? printName(Record, Ctx) : Record->getNameAsString();
+      if (Parent.empty()) {
+        if (const clang::TypedefNameDecl* Typedef = Record->getTypedefNameForAnonDecl())
+          Parent = Typedef->getNameAsString();
+      }
+    }
     if (Parent.empty())
       return Field->getNameAsString();
     return Parent + (Cxx ? "::" : ".") + Field->getNameAsString();
@@ -167,15 +173,25 @@ std::string urnForDecl(const clang::Decl* D, clang::ASTContext& Ctx, const std::
     return {};
   const bool Cxx = Ctx.getLangOpts().CPlusPlus;
   std::string Nss = qualifiedName(ND, Cxx, Ctx);
-  if (Nss.empty())
-    return {};
+  const std::string Rel = relativePath(Root, ResolvedPath);
+  if (Nss.empty()) {
+    const auto* Tag = llvm::dyn_cast<clang::TagDecl>(ND);
+    if (!Tag || Rel.empty())
+      return {};
+    unsigned Line = Ctx.getSourceManager().getExpansionLineNumber(ND->getLocation());
+    if (Line == 0)
+      return {};
+    const char* Kind = Tag->isEnum() ? "enum" : Tag->isUnion() ? "union" : "struct";
+    // Keep the typedef name on the alias. The anonymous tag itself stays file-local
+    // so the two declarations do not collapse onto one URN.
+    Nss = std::string(Kind) + "@" + std::to_string(Line);
+    return withFileScope(std::string("urn:codelint:") + (Cxx ? "cxx:" : "c:") + Nss, Rel);
+  }
   if (const auto* FD = llvm::dyn_cast<clang::FunctionDecl>(ND))
     Nss += templateArgList(FD, Ctx) + functionSignature(FD, Ctx);
   std::string Urn = std::string("urn:codelint:") + (Cxx ? "cxx:" : "c:") + Nss;
-  if (fileLocal(D)) {
-    std::string Rel = relativePath(Root, ResolvedPath);
+  if (fileLocal(D))
     Urn = withFileScope(Urn, Rel);
-  }
   return Urn;
 }
 

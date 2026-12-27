@@ -445,6 +445,14 @@ public:
       if (const auto* ND = llvm::dyn_cast<clang::NamedDecl>(D)) {
         Slot.Record.Name = ND->getNameAsString();
         Slot.Record.QualifiedName = ND->getQualifiedNameAsString();
+        if (Slot.Record.Name.empty()) {
+          if (const auto* Tag = llvm::dyn_cast<clang::TagDecl>(ND)) {
+            if (const clang::TypedefNameDecl* Typedef = Tag->getTypedefNameForAnonDecl()) {
+              Slot.Record.Name = Typedef->getNameAsString();
+              Slot.Record.QualifiedName = Slot.Record.Name;
+            }
+          }
+        }
       }
       Slot.Record.Signature = signatureOf(D);
       Slot.Record.Id = urnForDecl(D, *Context, Root, Path);
@@ -741,6 +749,59 @@ std::string symbolKey(const std::string& Config, const std::string& Usr,
   return Config + "\n" + Usr + "\n" + DefFile;
 }
 
+std::string compileOutput(const clang::tooling::CompileCommand& Cmd) {
+  for (size_t I = 0; I < Cmd.CommandLine.size(); ++I) {
+    llvm::StringRef Arg(Cmd.CommandLine[I]);
+    if (Arg == "-o" && I + 1 < Cmd.CommandLine.size())
+      return Cmd.CommandLine[I + 1];
+    if (Arg.startswith("-o") && Arg.size() > 2 && !Arg.startswith("-objc"))
+      return std::string(Arg.drop_front(2));
+  }
+  return {};
+}
+
+// CMake Makefile and Ninja generators write objects under CMakeFiles/<target>.dir/.
+std::string cmakeTarget(llvm::StringRef Output) {
+  std::string Path = Output.str();
+  for (char& C : Path) {
+    if (C == '\\')
+      C = '/';
+  }
+  const std::string Marker = "CMakeFiles/";
+  size_t Pos = Path.find(Marker);
+  if (Pos == std::string::npos)
+    return {};
+  size_t Start = Pos + Marker.size();
+  size_t Dir = Path.find(".dir", Start);
+  if (Dir == std::string::npos || Dir == Start)
+    return {};
+  if (Dir + 4 < Path.size() && Path[Dir + 4] != '/')
+    return {};
+  std::string Target = Path.substr(Start, Dir - Start);
+  size_t Slash = Target.rfind('/');
+  if (Slash != std::string::npos)
+    Target = Target.substr(Slash + 1);
+  return Target;
+}
+
+bool inTestDirectory(llvm::StringRef Path) {
+  std::string Norm = Path.str();
+  for (char& C : Norm) {
+    if (C == '\\')
+      C = '/';
+  }
+  llvm::StringRef Rest(Norm);
+  while (!Rest.empty()) {
+    auto Split = Rest.split('/');
+    if (Split.first == "test" || Split.first == "tests")
+      return true;
+    if (Split.second == Rest)
+      break;
+    Rest = Split.second;
+  }
+  return false;
+}
+
 std::string commandFingerprint(const clang::tooling::CompileCommand& Cmd) {
   std::string Joined = normalizePath("", Cmd.Directory);
   Joined.push_back('\x1f');
@@ -1001,7 +1062,7 @@ bool mergeFacts(const std::vector<TuFact>& Facts, const std::string& Root, Snaps
     }
     std::string Dedup = FromId + "|" + ToId + "|" + Ref.Kind + "|" + Ref.File + "|" +
                         std::to_string(Ref.Line) + "|" + std::to_string(Ref.Column) + "|" +
-                        Ref.Config;
+                        Ref.Config + "|" + std::to_string(Ref.TuId);
     if (!SeenRef.insert(Dedup).second)
       continue;
     ReferenceRecord Out;
@@ -1086,6 +1147,8 @@ bool scanProject(const std::string& CompileDbDir, const std::string& Root,
       PlannedTu Item;
       Item.Source = Source;
       Item.File = relativePath(Root, Source);
+      if (inTestDirectory(Item.File) || inTestDirectory(Source))
+        continue;
       Item.Missing = true;
       Item.Fingerprint = "missing";
       Planned.push_back(std::move(Item));
@@ -1098,10 +1161,16 @@ bool scanProject(const std::string& CompileDbDir, const std::string& Root,
       Item.Source = Source;
       Item.Command.Filename = absoluteCompileFile(Command, Source, Root);
       Item.File = relativePath(Root, Item.Command.Filename);
+      if (inTestDirectory(Item.File) || inTestDirectory(Source))
+        continue;
       Item.Config = configKey(Command);
       Item.Fingerprint = commandFingerprint(Item.Command);
       Planned.push_back(std::move(Item));
     }
+  }
+  if (Planned.empty()) {
+    Error = "compilation database has no source files outside test directories";
+    return false;
   }
 
   IndexStore Store;
@@ -1114,7 +1183,8 @@ bool scanProject(const std::string& CompileDbDir, const std::string& Root,
   if (Exists && Store.hasSchema()) {
     std::string MetaError;
     if (Store.readMeta(ExistingMeta, MetaError) && ExistingMeta.Root == Root &&
-        ExistingMeta.CompileDb == CompileDbDir && ExistingMeta.Format == kSnapshotFormat)
+        ExistingMeta.CompileDb == CompileDbDir && ExistingMeta.Format == kSnapshotFormat &&
+        ExistingMeta.SchemaVersion == kSchemaVersion)
       Incremental = true;
   }
   if (!Incremental) {
@@ -1210,6 +1280,10 @@ bool scanProject(const std::string& CompileDbDir, const std::string& Root,
     Unit.File = Item.File;
     Unit.Config = Item.Config;
     Unit.CommandFingerprint = Item.Fingerprint;
+    if (!Item.Missing) {
+      Unit.Output = compileOutput(Item.Command);
+      Unit.Target = cmakeTarget(Unit.Output);
+    }
 
     TuFact Fact;
     if (Item.Missing) {
