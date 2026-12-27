@@ -754,7 +754,7 @@ std::string compileOutput(const clang::tooling::CompileCommand& Cmd) {
     llvm::StringRef Arg(Cmd.CommandLine[I]);
     if (Arg == "-o" && I + 1 < Cmd.CommandLine.size())
       return Cmd.CommandLine[I + 1];
-    if (Arg.startswith("-o") && Arg.size() > 2 && !Arg.startswith("-objc"))
+    if (startsWith(Arg, "-o") && Arg.size() > 2 && !startsWith(Arg, "-objc"))
       return std::string(Arg.drop_front(2));
   }
   return {};
