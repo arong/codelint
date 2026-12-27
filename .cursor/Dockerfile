@@ -15,6 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libedit-dev \
     libncurses-dev \
     libxml2-dev \
+    libsqlite3-dev \
     libzstd-dev \
     make \
     pkg-config \

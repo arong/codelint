@@ -102,7 +102,7 @@ def main():
 
     commands = json.loads((db_dir / "compile_commands.json").read_text())
     sources = {command["file"] for command in commands}
-    snapshot = out_dir / "review.json"
+    snapshot = out_dir / "review.db"
     started = time.monotonic()
     scan = json.loads(
         run_tool(tool, ["scan", "-p", str(db_dir), "--snapshot", str(snapshot), "--root", str(root)])
@@ -190,14 +190,15 @@ def main():
         print("sample/hello-world.c:77 did not resolve that file's main", file=sys.stderr)
         return 1
 
-    snap = json.loads(snapshot.read_text())
+    import sqlite3
+    symbols = sqlite3.connect(snapshot).execute("select count(*) from symbols").fetchone()[0]
     print(
         "libevent replay ok:",
         f"sources {len(sources)}",
         f"commands {len(commands)}",
         f"scan {scan_s:.2f}s",
         f"snapshot {snapshot.stat().st_size / 2**20:.2f} MiB",
-        f"symbols {len(snap['symbols'])}",
+        f"symbols {symbols}",
         f"callers {matched}/{reference}",
         f"extra {extra}",
     )

@@ -145,15 +145,31 @@ if(CODELINT_BUILD_REVIEW_CONTEXT)
     endif()
     message(STATUS "cpp-review-context resource dir: ${CODELINT_CLANG_RESOURCE_DIR}")
 
+    find_package(SQLite3)
+    if(NOT SQLite3_FOUND)
+        find_path(SQLite3_INCLUDE_DIR sqlite3.h)
+        find_library(SQLite3_LIBRARY sqlite3)
+        if(NOT SQLite3_INCLUDE_DIR OR NOT SQLite3_LIBRARY)
+            message(FATAL_ERROR "cpp-review-context needs SQLite3")
+        endif()
+    endif()
+
     add_executable(cpp-review-context
         src/review/main.cpp
         src/review/Scanner.cpp
         src/review/Snapshot.cpp
+        src/review/Store.cpp
+        src/review/Urn.cpp
         src/review/Query.cpp
     )
     target_include_directories(cpp-review-context PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/review
     )
+    if(SQLite3_FOUND)
+        target_include_directories(cpp-review-context PRIVATE ${SQLite3_INCLUDE_DIRS})
+    else()
+        target_include_directories(cpp-review-context PRIVATE ${SQLite3_INCLUDE_DIR})
+    endif()
     target_compile_definitions(cpp-review-context PRIVATE
         CODELINT_LLVM_VERSION_MAJOR=${LLVM_VERSION_MAJOR}
         "CODELINT_CLANG_RESOURCE_DIR=\"${CODELINT_CLANG_RESOURCE_DIR}\""
@@ -167,6 +183,13 @@ if(CODELINT_BUILD_REVIEW_CONTEXT)
         clangLex
         clangSerialization
     )
+    if(TARGET SQLite3::SQLite3)
+        target_link_libraries(cpp-review-context PRIVATE SQLite3::SQLite3)
+    elseif(TARGET SQLite::SQLite3)
+        target_link_libraries(cpp-review-context PRIVATE SQLite::SQLite3)
+    else()
+        target_link_libraries(cpp-review-context PRIVATE ${SQLite3_LIBRARY})
+    endif()
     set_target_properties(cpp-review-context PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
     )

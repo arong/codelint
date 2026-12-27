@@ -35,7 +35,8 @@ jobs:
             llvm-${LLVM_VERSION}-dev \
             clang-${LLVM_VERSION} \
             clang-tidy-${LLVM_VERSION} \
-            libclang-${LLVM_VERSION}-dev
+            libclang-${LLVM_VERSION}-dev \
+            libsqlite3-dev
 
       - name: Set trunk version
         id: version
@@ -138,7 +139,7 @@ jobs:
           "${REVIEW_DIR}/cpp-review-context" --help
           "${REVIEW_DIR}/cpp-review-context" scan \
             -p "${SMOKE}/build" \
-            --snapshot "${SMOKE}/build/review.json" \
+            --snapshot "${SMOKE}/build/review.db" \
             --root "${SMOKE}" > "${SMOKE}/scan.json"
           python3 - "${SMOKE}/scan.json" << 'PY'
           import json, sys
