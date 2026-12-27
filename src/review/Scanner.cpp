@@ -1184,7 +1184,7 @@ bool scanProject(const std::string& CompileDbDir, const std::string& Root,
     std::string MetaError;
     if (Store.readMeta(ExistingMeta, MetaError) && ExistingMeta.Root == Root &&
         ExistingMeta.CompileDb == CompileDbDir && ExistingMeta.Format == kSnapshotFormat &&
-        ExistingMeta.SchemaVersion == kSchemaVersion)
+        ExistingMeta.SchemaVersion == kSchemaVersion && Store.hasAutoIncrementUnits())
       Incremental = true;
   }
   if (!Incremental) {
@@ -1198,19 +1198,29 @@ bool scanProject(const std::string& CompileDbDir, const std::string& Root,
   std::map<std::string, CompileUnitRecord> ExistingUnits;
   std::map<int64_t, std::vector<std::string>> ExistingIncludes;
   std::map<std::string, FileRecord> ExistingFiles;
+  std::set<int64_t> RetryTu;
   if (Incremental) {
     std::vector<CompileUnitRecord> Units;
     std::vector<FileRecord> Files;
     std::vector<std::pair<int64_t, std::string>> Includes;
+    std::vector<GapRecord> Gaps;
     if (!Store.loadCompileUnits(Units, Error) || !Store.loadFiles(Files, Error) ||
         !Store.loadAllIncludes(Includes, Error))
       return false;
+    if (!Store.loadGaps(Gaps)) {
+      Error = "cannot read snapshot gaps";
+      return false;
+    }
     for (const CompileUnitRecord& Unit : Units)
       ExistingUnits[unitKey(Unit.File, Unit.Config, Unit.CommandFingerprint)] = Unit;
     for (const FileRecord& File : Files)
       ExistingFiles[File.Path] = File;
     for (const auto& Row : Includes)
       ExistingIncludes[Row.first].push_back(Row.second);
+    for (const GapRecord& Gap : Gaps) {
+      if (Gap.TuId != 0 && (Gap.Kind == "parse_failed" || Gap.Kind == "missing_command"))
+        RetryTu.insert(Gap.TuId);
+    }
   }
 
   std::map<std::string, std::string> CurrentHashes;
@@ -1241,7 +1251,7 @@ bool scanProject(const std::string& CompileDbDir, const std::string& Root,
       continue;
     }
     auto Found = ExistingUnits.find(Key);
-    if (Found == ExistingUnits.end() || fileChanged(Item.File)) {
+    if (Found == ExistingUnits.end() || fileChanged(Item.File) || RetryTu.count(Found->second.Id)) {
       Dirty.push_back(I);
       continue;
     }
@@ -1350,11 +1360,9 @@ bool scanProject(const std::string& CompileDbDir, const std::string& Root,
     Store.rollback();
     return false;
   }
-  for (const FileRecord& File : Snap.Files) {
-    if (!Store.upsertFile(File, Error)) {
-      Store.rollback();
-      return false;
-    }
+  if (!Store.replaceFiles(Snap.Files, Error)) {
+    Store.rollback();
+    return false;
   }
   if (!Store.writeMerged(Snap, Error) || !Store.writeGaps(Snap.Gaps, Error) ||
       !Store.commit(Error)) {
