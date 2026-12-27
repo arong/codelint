@@ -23,7 +23,7 @@ This repository contains C/C++ review tools. Start with the page for the job you
 | Component | Role | Entry |
 |-----------|------|-------|
 | `codelint-core` | clang-tidy plugin. Build output is `build/lib/codelint-core.dylib` or `build/lib/codelint-core.so`. | [docs/codelint-core.md](docs/codelint-core.md) |
-| `cpp-review-context` | Clang index and query CLI. Build output is `build/bin/cpp-review-context`. | [docs/cpp-review-context.md](docs/cpp-review-context.md) |
+| `cpp-review-context` | Clang index and lookup CLI. Build output is `build/bin/cpp-review-context`. | [docs/cpp-review-context.md](docs/cpp-review-context.md) |
 | VS Code extension | Runs a local `clang-tidy --load` and reports findings. It does not bundle LLVM or the plugin. | [extensions/vscode-codelint](extensions/vscode-codelint/README.md) |
 | Skills | Agent workflows for clang-tidy and GLM review. | [skills](skills/) |
 | Packaging | Scripts that assemble plugin, review-context, and skill archives. | [packaging](packaging/README.md) |

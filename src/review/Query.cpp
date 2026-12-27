@@ -202,7 +202,8 @@ void trimToBudget(llvm::json::Object& Out, unsigned MaxBytes) {
     return true;
   };
   while (serialize(Out).size() > MaxBytes) {
-    if (shrink("callers") || shrink("callees") || shrink("usages") || shrink("targets"))
+    if (shrink("callers") || shrink("callees") || shrink("usages") || shrink("targets") ||
+        shrink("candidates"))
       continue;
     break;
   }
@@ -218,6 +219,67 @@ bool collectIds(IndexStore& Store, const std::vector<SymbolRecord>& Symbols,
       Ids.push_back(Id);
   }
   return !Ids.empty();
+}
+
+unsigned distinctUrns(const std::vector<SymbolRecord>& Symbols) {
+  std::set<std::string> Ids;
+  for (const SymbolRecord& Sym : Symbols)
+    Ids.insert(Sym.Id);
+  return static_cast<unsigned>(Ids.size());
+}
+
+void keepTarget(IndexStore& Store, std::vector<SymbolRecord>& Symbols, const std::string& Target) {
+  if (Target.empty())
+    return;
+  std::vector<SymbolRecord> Kept;
+  for (const SymbolRecord& Sym : Symbols) {
+    if (symbolHasTarget(Store, Sym, Target))
+      Kept.push_back(Sym);
+  }
+  Symbols.swap(Kept);
+}
+
+llvm::json::Object candidateList(IndexStore& Store, const Snapshot& Snap, QueryCache& Cache,
+                                 const std::vector<SymbolRecord>& Matches,
+                                 const QueryBudget& Budget, const std::string& RequestId) {
+  std::vector<SymbolRecord> Unique;
+  std::set<std::string> Seen;
+  for (const SymbolRecord& Sym : Matches) {
+    if (Seen.insert(Sym.Id).second)
+      Unique.push_back(Sym);
+  }
+  Cache.refreshChangedFiles();
+  for (const SymbolRecord& Sym : Unique) {
+    Cache.watch(Sym.File);
+    if (!Sym.DefFile.empty())
+      Cache.watch(Sym.DefFile);
+  }
+  llvm::json::Object Out;
+  if (!RequestId.empty())
+    Out["request_id"] = RequestId;
+  addCoverage(Out, Store, Snap, Cache);
+  Out["ambiguous"] = true;
+  Out["candidates_found"] = static_cast<int64_t>(Unique.size());
+  llvm::json::Array Candidates;
+  for (size_t I = 0; I < Unique.size() && I < Budget.Limit; ++I) {
+    const SymbolRecord& Sym = Unique[I];
+    Candidates.push_back(llvm::json::Object{{"id", Sym.Id},
+                                            {"qualified_name", Sym.QualifiedName},
+                                            {"signature", Sym.Signature},
+                                            {"file", Sym.File},
+                                            {"line", static_cast<int64_t>(Sym.Line)}});
+  }
+  Out["candidates_shown"] = static_cast<int64_t>(Candidates.size());
+  Out["truncated"] = Unique.size() > Candidates.size();
+  Out["candidates"] = std::move(Candidates);
+  trimToBudget(Out, Budget.MaxBytes);
+  if (auto* Arr = Out.getArray("candidates"))
+    Out["candidates_shown"] = static_cast<int64_t>(Arr->size());
+  int64_t Shown = 0;
+  if (auto Value = Out.getInteger("candidates_shown"))
+    Shown = *Value;
+  Out["truncated"] = Shown < static_cast<int64_t>(Unique.size());
+  return Out;
 }
 
 } // namespace
@@ -292,14 +354,14 @@ llvm::json::Object queryContext(IndexStore& Store, const Snapshot& Snap, QueryCa
   Cache.refreshChangedFiles();
   std::vector<SymbolRecord> Targets;
   if (!Request.SymbolId.empty()) {
-    Store.findSymbolsByUrn(Request.SymbolId, Request.Config, Targets);
+    Store.resolveSymbols(Request.SymbolId, Request.Config, Targets);
     if (Targets.empty()) {
       Error = "unknown symbol id " + Request.SymbolId;
       return {};
     }
   } else {
     if (Request.File.empty()) {
-      Error = "query needs --file or --symbol";
+      Error = "lookup needs --file or --symbol";
       return {};
     }
     std::string Rel = relativePath(Snap.Root, absolutePath(Snap.Root, Request.File));
@@ -322,17 +384,15 @@ llvm::json::Object queryContext(IndexStore& Store, const Snapshot& Snap, QueryCa
   }
 
   if (!Request.Target.empty()) {
-    std::vector<SymbolRecord> Kept;
-    for (const SymbolRecord& Sym : Targets) {
-      if (symbolHasTarget(Store, Sym, Request.Target))
-        Kept.push_back(Sym);
-    }
-    Targets.swap(Kept);
+    keepTarget(Store, Targets, Request.Target);
     if (Targets.empty()) {
       Error = "no symbol in target " + Request.Target;
       return {};
     }
   }
+
+  if (!Request.SymbolId.empty() && distinctUrns(Targets) > 1)
+    return candidateList(Store, Snap, Cache, Targets, Budget, Request.RequestId);
 
   for (const SymbolRecord& Sym : Targets) {
     Cache.watch(Sym.File);
@@ -431,20 +491,15 @@ llvm::json::Object symbolView(IndexStore& Store, const Snapshot& Snap, QueryCach
                               const QueryBudget& Budget, const std::string& Config,
                               const std::string& Target, std::string& Error) {
   std::vector<SymbolRecord> Matches;
-  Store.findSymbolsByUrn(SymbolId, Config, Matches);
-  if (!Target.empty()) {
-    std::vector<SymbolRecord> Kept;
-    for (const SymbolRecord& Sym : Matches) {
-      if (symbolHasTarget(Store, Sym, Target))
-        Kept.push_back(Sym);
-    }
-    Matches.swap(Kept);
-  }
+  Store.resolveSymbols(SymbolId, Config, Matches);
+  keepTarget(Store, Matches, Target);
   if (Matches.empty()) {
     Error = Target.empty() ? "unknown symbol id " + SymbolId
                            : "unknown symbol id " + SymbolId + " in target " + Target;
     return {};
   }
+  if (distinctUrns(Matches) > 1)
+    return candidateList(Store, Snap, Cache, Matches, Budget, {});
   if (Matches.size() > 1 && Config.empty()) {
     Error = "symbol id is ambiguous across compile configurations; pass --config";
     return {};

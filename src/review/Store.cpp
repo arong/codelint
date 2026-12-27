@@ -7,6 +7,7 @@
 
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <sstream>
 
 namespace codelint {
@@ -45,6 +46,110 @@ SymbolRecord symbolFrom(sqlite3_stmt* Stmt) {
 const char* kSymbolSelect =
     "SELECT urn, usr, config, name, qualified_name, kind, signature, file, line, end_line, "
     "definition_file, definition_line, definition_end_line FROM symbols";
+
+std::string urnNss(const std::string& Urn) {
+  const std::string Cxx = "urn:codelint:cxx:";
+  const std::string C = "urn:codelint:c:";
+  if (Urn.rfind(Cxx, 0) == 0)
+    return Urn.substr(Cxx.size());
+  if (Urn.rfind(C, 0) == 0)
+    return Urn.substr(C.size());
+  return Urn;
+}
+
+std::string urnLang(const std::string& Urn) {
+  if (Urn.rfind("urn:codelint:cxx:", 0) == 0)
+    return "cxx";
+  if (Urn.rfind("urn:codelint:c:", 0) == 0)
+    return "c";
+  return {};
+}
+
+struct SymbolQuery {
+  std::string Lang;
+  std::string Text;
+  bool Glob = false;
+};
+
+SymbolQuery parseSymbolQuery(std::string Pattern) {
+  if (Pattern.rfind("urn:codelint:", 0) == 0)
+    Pattern = Pattern.substr(std::string("urn:codelint:").size());
+  SymbolQuery Query;
+  if (Pattern.rfind("cxx:", 0) == 0) {
+    Query.Lang = "cxx";
+    Pattern = Pattern.substr(4);
+  } else if (Pattern.rfind("c:", 0) == 0) {
+    Query.Lang = "c";
+    Pattern = Pattern.substr(2);
+  }
+  Query.Text = Pattern;
+  Query.Glob = Pattern.find('*') != std::string::npos || Pattern.find('?') != std::string::npos;
+  return Query;
+}
+
+bool globMatch(const std::string& Text, const std::string& Pattern) {
+  size_t Ti = 0;
+  size_t Pi = 0;
+  size_t Star = std::string::npos;
+  size_t Match = 0;
+  while (Ti < Text.size()) {
+    if (Pi < Pattern.size() && (Pattern[Pi] == '?' || Pattern[Pi] == Text[Ti])) {
+      ++Ti;
+      ++Pi;
+    } else if (Pi < Pattern.size() && Pattern[Pi] == '*') {
+      Star = Pi++;
+      Match = Ti;
+    } else if (Star != std::string::npos) {
+      Pi = Star + 1;
+      Ti = ++Match;
+    } else {
+      return false;
+    }
+  }
+  while (Pi < Pattern.size() && Pattern[Pi] == '*')
+    ++Pi;
+  return Pi == Pattern.size();
+}
+
+std::string globEscape(const std::string& Text) {
+  std::string Out;
+  Out.reserve(Text.size());
+  for (char C : Text) {
+    if (C == '*' || C == '?' || C == '[') {
+      Out.push_back('[');
+      Out.push_back(C);
+      Out.push_back(']');
+    } else {
+      Out.push_back(C);
+    }
+  }
+  return Out;
+}
+
+bool endsWith(const std::string& Text, const std::string& Suffix) {
+  return Text.size() >= Suffix.size() &&
+         Text.compare(Text.size() - Suffix.size(), Suffix.size(), Suffix) == 0;
+}
+
+bool signatureHit(const SymbolRecord& Sym, const std::string& Text) {
+  const std::string Nss = urnNss(Sym.Id);
+  if (Nss == Text || endsWith(Nss, ":" + Text) || endsWith(Nss, Text))
+    return true;
+  return !Sym.Signature.empty() && Sym.Signature.find(Text) != std::string::npos;
+}
+
+bool globHit(const SymbolRecord& Sym, const std::string& Pattern) {
+  return globMatch(urnNss(Sym.Id), Pattern) || globMatch(Sym.QualifiedName, Pattern) ||
+         globMatch(Sym.Name, Pattern);
+}
+
+void keepLang(std::vector<SymbolRecord>& Rows, const std::string& Lang) {
+  if (Lang.empty())
+    return;
+  Rows.erase(std::remove_if(Rows.begin(), Rows.end(),
+                            [&](const SymbolRecord& Sym) { return urnLang(Sym.Id) != Lang; }),
+             Rows.end());
+}
 
 } // namespace
 
@@ -267,6 +372,8 @@ CREATE TABLE IF NOT EXISTS tu_refs (
   config TEXT
 );
 CREATE INDEX IF NOT EXISTS symbols_urn ON symbols(urn);
+CREATE INDEX IF NOT EXISTS symbols_name ON symbols(name);
+CREATE INDEX IF NOT EXISTS symbols_qualified_name ON symbols(qualified_name);
 CREATE INDEX IF NOT EXISTS symbols_usr_config ON symbols(usr, config);
 CREATE INDEX IF NOT EXISTS symbols_file_line ON symbols(file, line, end_line);
 CREATE INDEX IF NOT EXISTS symbols_def_line ON symbols(definition_file, definition_line, definition_end_line);
@@ -547,6 +654,138 @@ bool IndexStore::findSymbolsByUrn(const std::string& Urn, const std::string& Con
   while (sqlite3_step(Stmt) == SQLITE_ROW)
     Out.push_back(symbolFrom(Stmt));
   sqlite3_finalize(Stmt);
+  return true;
+}
+
+bool IndexStore::resolveSymbols(const std::string& Pattern, const std::string& Config,
+                                std::vector<SymbolRecord>& Out) const {
+  Out.clear();
+  if (Pattern.empty() || !Db)
+    return true;
+
+  const SymbolQuery Query = parseSymbolQuery(Pattern);
+  if (Query.Text.empty())
+    return true;
+
+  auto fetch = [&](const std::string& Sql, const std::vector<std::string>& Binds) -> bool {
+    sqlite3_stmt* Stmt = nullptr;
+    if (sqlite3_prepare_v2(Db, Sql.c_str(), -1, &Stmt, nullptr) != SQLITE_OK)
+      return false;
+    for (size_t I = 0; I < Binds.size(); ++I)
+      bindText(Stmt, static_cast<int>(I + 1), Binds[I]);
+    while (sqlite3_step(Stmt) == SQLITE_ROW)
+      Out.push_back(symbolFrom(Stmt));
+    sqlite3_finalize(Stmt);
+    return true;
+  };
+
+  auto finish = [&]() {
+    keepLang(Out, Query.Lang);
+    std::sort(Out.begin(), Out.end(), [](const SymbolRecord& A, const SymbolRecord& B) {
+      if (A.Id != B.Id)
+        return A.Id < B.Id;
+      return A.Config < B.Config;
+    });
+    Out.erase(std::unique(Out.begin(), Out.end(),
+                          [](const SymbolRecord& A, const SymbolRecord& B) {
+                            return A.Id == B.Id && A.Config == B.Config;
+                          }),
+              Out.end());
+  };
+
+  auto addExact = [&](const std::string& Lang) -> bool {
+    std::vector<SymbolRecord> Rows;
+    if (!findSymbolsByUrn("urn:codelint:" + Lang + ":" + Query.Text, Config, Rows))
+      return false;
+    Out.insert(Out.end(), Rows.begin(), Rows.end());
+    return true;
+  };
+
+  if (Query.Lang.empty()) {
+    if (!addExact("c") || !addExact("cxx"))
+      return false;
+  } else if (!addExact(Query.Lang)) {
+    return false;
+  }
+  if (!Out.empty()) {
+    finish();
+    return true;
+  }
+
+  std::string Where = " WHERE 1=1";
+  std::vector<std::string> Binds;
+  if (!Config.empty()) {
+    Where += " AND config=?";
+    Binds.push_back(Config);
+  }
+  if (Query.Lang == "c")
+    Where += " AND urn LIKE 'urn:codelint:c:%'";
+  else if (Query.Lang == "cxx")
+    Where += " AND urn LIKE 'urn:codelint:cxx:%'";
+
+  if (!Query.Glob) {
+    std::string Sql = std::string(kSymbolSelect) + Where +
+                      " AND (name=? OR qualified_name=?) ORDER BY urn, config";
+    std::vector<std::string> NameBinds = Binds;
+    NameBinds.push_back(Query.Text);
+    NameBinds.push_back(Query.Text);
+    if (!fetch(Sql, NameBinds))
+      return false;
+    if (!Out.empty()) {
+      finish();
+      return true;
+    }
+
+    if (Query.Text.find('(') != std::string::npos) {
+      const std::string Like = "*" + globEscape(Query.Text) + "*";
+      Sql = std::string(kSymbolSelect) + Where +
+            " AND (urn GLOB ? OR signature GLOB ?) ORDER BY urn, config";
+      std::vector<std::string> SigBinds = Binds;
+      SigBinds.push_back(Like);
+      SigBinds.push_back(Like);
+      if (!fetch(Sql, SigBinds))
+        return false;
+      std::vector<SymbolRecord> Hits;
+      for (const SymbolRecord& Sym : Out) {
+        if (signatureHit(Sym, Query.Text))
+          Hits.push_back(Sym);
+      }
+      Out.swap(Hits);
+      if (!Out.empty()) {
+        finish();
+        return true;
+      }
+    }
+  } else {
+    std::string Sql = std::string(kSymbolSelect) + Where +
+                      " AND (name GLOB ? OR qualified_name GLOB ? OR urn GLOB ? OR urn GLOB ?) "
+                      "ORDER BY urn, config";
+    std::vector<std::string> GlobBinds = Binds;
+    GlobBinds.push_back(Query.Text);
+    GlobBinds.push_back(Query.Text);
+    GlobBinds.push_back("urn:codelint:c:" + Query.Text);
+    GlobBinds.push_back("urn:codelint:cxx:" + Query.Text);
+    if (!fetch(Sql, GlobBinds))
+      return false;
+    std::vector<SymbolRecord> Hits;
+    for (const SymbolRecord& Sym : Out) {
+      if (globHit(Sym, Query.Text))
+        Hits.push_back(Sym);
+    }
+    Out.swap(Hits);
+    finish();
+    return true;
+  }
+
+  const std::string Sub = "*" + globEscape(Query.Text) + "*";
+  std::string Sql = std::string(kSymbolSelect) + Where +
+                    " AND (name GLOB ? OR qualified_name GLOB ?) ORDER BY urn, config";
+  std::vector<std::string> SubBinds = Binds;
+  SubBinds.push_back(Sub);
+  SubBinds.push_back(Sub);
+  if (!fetch(Sql, SubBinds))
+    return false;
+  finish();
   return true;
 }
 

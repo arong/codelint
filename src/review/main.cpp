@@ -17,12 +17,12 @@ void usage() {
   llvm::errs()
       << "cpp-review-context: C/C++ context for AI code review\n\n"
       << "  cpp-review-context scan -p <build-dir> --snapshot <file> [--root <dir>]\n"
-      << "  cpp-review-context query --snapshot <file> --file <path> [--lines A:B] "
+      << "  cpp-review-context lookup --snapshot <file> --file <path> [--lines A:B] "
          "[--include-source]\n"
-      << "  cpp-review-context query --snapshot <file> --symbol <urn>\n"
-      << "  cpp-review-context query --snapshot <file> --batch -\n"
-      << "  cpp-review-context inspect <urn> --snapshot <file> [--config <id>] [--target <name>]\n"
-      << "  cpp-review-context usages|callers|callees <urn> --snapshot <file> [--limit N] "
+      << "  cpp-review-context lookup --snapshot <file> --symbol <name>\n"
+      << "  cpp-review-context lookup --snapshot <file> --batch -\n"
+      << "  cpp-review-context inspect <name> --snapshot <file> [--config <id>] [--target <name>]\n"
+      << "  cpp-review-context usages|callers|callees <name> --snapshot <file> [--limit N] "
          "[--target <name>]\n"
       << "  cpp-review-context diff --snapshot <file> [--base <rev>]\n";
 }
@@ -176,7 +176,7 @@ int main(int argc, char** argv) {
   Store.loadGaps(Snap.Gaps);
   codelint::review::QueryCache Cache(Store, Snap);
 
-  if (Command == "query") {
+  if (Command == "lookup") {
     if (Batch == "-") {
       std::string Line;
       while (std::getline(std::cin, Line)) {

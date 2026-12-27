@@ -7,7 +7,7 @@ Repository index: [readme.md](../readme.md).
 | [codelint-core.md](codelint-core.md) | Plugin checks, examples, and the clang-tidy command line |
 | [clang-tidy-integration.md](clang-tidy-integration.md) | Installing the plugin, `.clang-tidy`, output formats, and CI |
 | [check-docs/](check-docs/README.md) | One page per documented check |
-| [cpp-review-context.md](cpp-review-context.md) | Scan, query, and diff commands for review context |
+| [cpp-review-context.md](cpp-review-context.md) | Scan, lookup, and diff commands for review context |
 | [cpp-code-review-agent.md](cpp-code-review-agent.md) | Design discussion. The implemented tool is `cpp-review-context`. |
 
 Other entry points outside this directory:

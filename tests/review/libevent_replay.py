@@ -123,7 +123,7 @@ def main():
     requests = [{"id": name, "file": file, "lines": [line, line]} for name, (file, line) in FUNCS.items()]
     batch = run_tool(
         tool,
-        ["query", "--snapshot", str(snapshot), "--batch", "-", "--limit", "1000", "--max-bytes", "0"],
+        ["lookup", "--snapshot", str(snapshot), "--batch", "-", "--limit", "1000", "--max-bytes", "0"],
         stdin="".join(json.dumps(item) + "\n" for item in requests),
     )
     rows = [json.loads(line) for line in batch.splitlines() if line.strip()]
@@ -146,7 +146,7 @@ def main():
         run_tool(
             tool,
             [
-                "query",
+                "lookup",
                 "--snapshot",
                 str(snapshot),
                 "--file",
@@ -169,7 +169,7 @@ def main():
         run_tool(
             tool,
             [
-                "query",
+                "lookup",
                 "--snapshot",
                 str(snapshot),
                 "--file",
