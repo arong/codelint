@@ -39,8 +39,9 @@ public:
   bool findSymbolsByUrn(const std::string& Urn, const std::string& Config,
                         std::vector<SymbolRecord>& Out) const;
   // Resolve a query pattern to index rows. Prefixes `urn:codelint:` and `c:` /
-  // `cxx:` are optional. Matching walks exact URN, names, signature fragments,
-  // globs, then substrings. The database is not modified.
+  // `cxx:` are optional. Matching walks exact URN, file-local `path:name`,
+  // names, signature fragments, globs, then substrings. The database is not
+  // modified.
   bool resolveSymbols(const std::string& Pattern, const std::string& Config,
                       std::vector<SymbolRecord>& Out) const;
   bool findSymbolsInRange(const std::string& File, unsigned Start, unsigned End,

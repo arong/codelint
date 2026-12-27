@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <map>
 #include <memory>
 #include <set>
@@ -469,19 +470,30 @@ public:
       unsigned BeginLine = Line;
       unsigned EndLine = Line;
       extentOf(*Context, RangeDecl, Directory, Root, Path, Line, BeginLine, EndLine);
+      unsigned NameLine = Line;
+      if (const auto* ND = llvm::dyn_cast<clang::NamedDecl>(RangeDecl)) {
+        std::string NamePath;
+        unsigned MappedName = 0;
+        unsigned NameCol = 0;
+        if (fileLocation(*Context, ND->getLocation(), NamePath, MappedName, NameCol)) {
+          NamePath = resolvePath(NamePath);
+          if (sameFile(NamePath, Path) && MappedName != 0)
+            NameLine = MappedName;
+        }
+      }
       std::string Rel = relativePath(Root, Path);
       if (IsDecl && !IsDef) {
         if (Slot.Record.File.empty() || Slot.Record.File == Slot.Record.DefFile) {
           Slot.Record.File = Rel;
-          Slot.Record.Line = BeginLine;
+          Slot.Record.Line = NameLine;
           Slot.Record.EndLine = EndLine;
         } else if (Slot.Record.File == Rel) {
-          Slot.Record.Line = std::min(Slot.Record.Line, BeginLine);
+          Slot.Record.Line = std::min(Slot.Record.Line, NameLine);
           Slot.Record.EndLine = std::max(Slot.Record.EndLine, EndLine);
         }
       } else if (Slot.Record.File.empty()) {
         Slot.Record.File = Rel;
-        Slot.Record.Line = BeginLine;
+        Slot.Record.Line = NameLine;
         Slot.Record.EndLine = EndLine;
       }
       if (IsDef) {
@@ -683,9 +695,11 @@ void mergeSymbol(PendingSymbol& Existing, const PendingSymbol& Incoming) {
     Out.DefFile = First.first;
     Out.DefLine = First.second.Line;
     Out.DefEndLine = First.second.EndLine;
-    if (!In.Signature.empty())
-      Out.Signature = In.Signature;
   }
+  const bool IncomingDef = !Incoming.Defs.empty() || !In.DefFile.empty();
+  const bool ExistingDef = !Existing.Defs.empty() || !Out.DefFile.empty();
+  if (!In.Signature.empty() && (IncomingDef || !ExistingDef || Out.Signature.empty()))
+    Out.Signature = In.Signature;
   if (!In.File.empty()) {
     const bool IncomingIsDecl = In.DefFile.empty() || In.File != In.DefFile;
     const bool ExistingIsDefSite = !Out.DefFile.empty() && Out.File == Out.DefFile;
@@ -747,6 +761,10 @@ std::string symbolKey(const std::string& Config, const std::string& Usr,
   if (DefFile.empty())
     return Config + "\n" + Usr;
   return Config + "\n" + Usr + "\n" + DefFile;
+}
+
+std::string mergeKey(const std::string& Config, const std::string& Usr, const std::string& Urn) {
+  return Config + "\n" + Usr + "\n" + Urn;
 }
 
 std::string compileOutput(const clang::tooling::CompileCommand& Cmd) {
@@ -885,12 +903,14 @@ PendingSymbol pendingFromFact(const TuSymbolFact& Sym) {
 bool mergeFacts(const std::vector<TuFact>& Facts, const std::string& Root, Snapshot& Snap,
                 std::string& Error) {
   std::map<std::string, PendingSymbol> Merged;
+  std::map<std::string, std::map<std::string, PendingSymbol>> PerDef;
   std::vector<PendingRef> AllRefs;
   std::set<std::string> AllFiles;
   std::set<std::string> Configs;
   std::map<std::string, std::set<std::string>> DefFiles;
   Snap.Symbols.clear();
   Snap.References.clear();
+  Snap.SymbolOwners.clear();
   Snap.Files.clear();
   Snap.Gaps.clear();
   Snap.TranslationUnits = static_cast<unsigned>(Facts.size());
@@ -913,10 +933,13 @@ bool mergeFacts(const std::vector<TuFact>& Facts, const std::string& Root, Snaps
     if (Failed)
       Snap.TranslationUnitsFailed++;
     for (const TuSymbolFact& Sym : Fact.Symbols) {
-      const std::string Key = Sym.Config + "\n" + Sym.Usr;
-      mergeSymbol(Merged[Key], pendingFromFact(Sym));
-      for (const auto& Def : Sym.Defs)
+      const std::string Key = mergeKey(Sym.Config, Sym.Usr, Sym.Urn);
+      PendingSymbol Incoming = pendingFromFact(Sym);
+      mergeSymbol(Merged[Key], Incoming);
+      for (const auto& Def : Sym.Defs) {
         DefFiles[Key].insert(Def.first);
+        mergeSymbol(PerDef[Key][Def.first], Incoming);
+      }
     }
     for (const TuRefFact& Ref : Fact.Refs) {
       PendingRef Out;
@@ -934,29 +957,41 @@ bool mergeFacts(const std::vector<TuFact>& Facts, const std::string& Root, Snaps
   }
 
   std::map<std::string, PendingSymbol> Split;
-  std::set<std::string> Ambiguous;
   for (auto& Item : Merged) {
-    const std::set<std::string>& FilesForUsr = DefFiles[Item.first];
-    if (FilesForUsr.size() <= 1) {
+    const std::set<std::string>& FilesForUrn = DefFiles[Item.first];
+    if (FilesForUrn.size() <= 1) {
       Split[Item.first] = Item.second;
       continue;
     }
-    Ambiguous.insert(Item.first);
-    for (const std::string& DefFile : FilesForUsr) {
-      PendingSymbol Copy = Item.second;
-      auto Site = Item.second.Defs.find(DefFile);
-      if (Site == Item.second.Defs.end())
+    for (const std::string& DefFile : FilesForUrn) {
+      auto FileFacts = PerDef[Item.first].find(DefFile);
+      if (FileFacts == PerDef[Item.first].end())
         continue;
+      PendingSymbol Copy = FileFacts->second;
+      auto Site = Copy.Defs.find(DefFile);
+      if (Site == Copy.Defs.end())
+        continue;
+      const DefSite Kept = Site->second;
+      Copy.Defs.clear();
+      Copy.Defs[DefFile] = Kept;
       Copy.Record.DefFile = DefFile;
-      Copy.Record.DefLine = Site->second.Line;
-      Copy.Record.DefEndLine = Site->second.EndLine;
-      if (Copy.Record.File.empty() || Item.second.Defs.count(Copy.Record.File)) {
+      Copy.Record.DefLine = Kept.Line;
+      Copy.Record.DefEndLine = Kept.EndLine;
+      if (Copy.Record.Signature.empty())
+        Copy.Record.Signature = Item.second.Record.Signature;
+      if (!Item.second.Record.File.empty() && FilesForUrn.count(Item.second.Record.File) == 0) {
+        Copy.Record.File = Item.second.Record.File;
+        Copy.Record.Line = Item.second.Record.Line;
+        Copy.Record.EndLine = Item.second.Record.EndLine;
+      } else if (Copy.Record.File.empty()) {
         Copy.Record.File = DefFile;
-        Copy.Record.Line = Site->second.Line;
-        Copy.Record.EndLine = Site->second.EndLine;
+        if (Copy.Record.Line == 0)
+          Copy.Record.Line = Kept.Line;
+        if (Copy.Record.EndLine == 0)
+          Copy.Record.EndLine = Kept.EndLine;
       }
       Copy.Record.Id = withFileScope(Copy.Record.Id, DefFile);
-      Split[symbolKey(Copy.Record.Config, Copy.Record.Usr, DefFile)] = Copy;
+      Split[Item.first + "\n" + DefFile] = Copy;
     }
   }
 
@@ -1016,14 +1051,21 @@ bool mergeFacts(const std::vector<TuFact>& Facts, const std::string& Root, Snaps
     return A.Usr < B.Usr;
   });
   std::map<std::string, std::string> IdByKey;
-  std::map<std::string, std::vector<std::string>> IdsByUsr;
+  std::map<std::string, std::set<std::string>> IdsByUsr;
+  std::set<std::string> Ambiguous;
   for (const SymbolRecord& Sym : Ordered) {
     const std::string Base = Sym.Config + "\n" + Sym.Usr;
-    if (Ambiguous.count(Base))
+    IdsByUsr[Base].insert(Sym.Id);
+    if (!Sym.File.empty())
+      IdByKey[symbolKey(Sym.Config, Sym.Usr, Sym.File)] = Sym.Id;
+    if (!Sym.DefFile.empty())
       IdByKey[symbolKey(Sym.Config, Sym.Usr, Sym.DefFile)] = Sym.Id;
-    else
-      IdByKey[Base] = Sym.Id;
-    IdsByUsr[Base].push_back(Sym.Id);
+  }
+  for (auto& Item : IdsByUsr) {
+    if (Item.second.size() > 1)
+      Ambiguous.insert(Item.first);
+    else if (Item.second.size() == 1)
+      IdByKey[Item.first] = *Item.second.begin();
   }
   Snap.Symbols = std::move(Ordered);
   auto Functions = buildFunctionIndex(Snap.Symbols);
@@ -1044,18 +1086,55 @@ bool mergeFacts(const std::vector<TuFact>& Facts, const std::string& Root, Snaps
     }
     auto Ids = IdsByUsr.find(Base);
     if (Ids != IdsByUsr.end() && Ids->second.size() == 1)
-      return Ids->second.front();
+      return *Ids->second.begin();
     return {};
+  };
+
+  auto resolveTuSymbol = [&](const TuSymbolFact& Sym, const std::string& TuFile) -> std::string {
+    const std::string Base = Sym.Config + "\n" + Sym.Usr;
+    auto Ids = IdsByUsr.find(Base);
+    if (Ids == IdsByUsr.end() || Ids->second.empty())
+      return {};
+    if (Ids->second.size() == 1)
+      return *Ids->second.begin();
+    if (!Sym.Urn.empty() && Ids->second.count(Sym.Urn))
+      return Sym.Urn;
+    const std::string Hint = !Sym.DefFile.empty() ? Sym.DefFile : Sym.File;
+    return resolveId(Sym.Config, Sym.Usr, Hint, TuFile);
+  };
+
+  std::map<std::string, std::string> TuUsr;
+  std::set<std::string> SeenOwner;
+  for (const TuFact& Fact : Facts) {
+    for (const TuSymbolFact& Sym : Fact.Symbols) {
+      std::string Urn = resolveTuSymbol(Sym, Fact.Unit.File);
+      if (Urn.empty())
+        continue;
+      TuUsr[std::to_string(Fact.Unit.Id) + "\n" + Sym.Usr] = Urn;
+      const std::string OwnerKey = Sym.Config + "\n" + Urn + "\n" + std::to_string(Fact.Unit.Id);
+      if (!SeenOwner.insert(OwnerKey).second)
+        continue;
+      Snap.SymbolOwners.push_back({Urn, Sym.Config, Fact.Unit.Id});
+    }
+  }
+
+  auto resolveRefId = [&](const PendingRef& Ref, const std::string& Usr) -> std::string {
+    if (Usr.empty())
+      return {};
+    auto It = TuUsr.find(std::to_string(Ref.TuId) + "\n" + Usr);
+    if (It != TuUsr.end())
+      return It->second;
+    return resolveId(Ref.Config, Usr, Ref.File, Ref.TuFile);
   };
 
   std::set<std::string> SeenRef;
   for (const PendingRef& Ref : AllRefs) {
-    std::string ToId = resolveId(Ref.Config, Ref.ToUsr, Ref.File, Ref.TuFile);
+    std::string ToId = resolveRefId(Ref, Ref.ToUsr);
     if (ToId.empty())
       continue;
     std::string FromId;
     if (!Ref.FromUsr.empty())
-      FromId = resolveId(Ref.Config, Ref.FromUsr, Ref.File, Ref.TuFile);
+      FromId = resolveRefId(Ref, Ref.FromUsr);
     if (FromId.empty()) {
       if (const SymbolRecord* Owner = enclosing(Functions, Ref.File, Ref.Line, Ref.Config))
         FromId = Owner->Id;
@@ -1111,6 +1190,67 @@ bool mergeFacts(const std::vector<TuFact>& Facts, const std::string& Root, Snaps
   Snap.FilesIndexed = static_cast<unsigned>(Snap.Files.size());
   Snap.SymbolCount = static_cast<unsigned>(Snap.Symbols.size());
   return true;
+}
+
+std::string trimGit(std::string Text) {
+  while (!Text.empty() && (Text.back() == '\n' || Text.back() == '\r' || Text.back() == ' '))
+    Text.pop_back();
+  size_t Start = 0;
+  while (Start < Text.size() && (Text[Start] == ' ' || Text[Start] == '\t'))
+    ++Start;
+  return Text.substr(Start);
+}
+
+bool runGit(const std::string& Root, const std::vector<std::string>& Args, std::string& Output) {
+  Output.clear();
+  std::string Cmd = "git -C '" + Root + "'";
+  for (const std::string& Arg : Args) {
+    Cmd += " '";
+    for (char C : Arg) {
+      if (C == '\'')
+        Cmd += "'\\''";
+      else
+        Cmd.push_back(C);
+    }
+    Cmd += "'";
+  }
+  Cmd += " 2>/dev/null";
+  FILE* Pipe = popen(Cmd.c_str(), "r");
+  if (!Pipe)
+    return false;
+  char Buf[4096];
+  while (fgets(Buf, sizeof(Buf), Pipe))
+    Output += Buf;
+  return pclose(Pipe) == 0;
+}
+
+void collectGitMeta(const std::string& Root, Snapshot& Snap) {
+  Snap.Repo.clear();
+  Snap.Branch.clear();
+  Snap.Tag.clear();
+  Snap.Commit.clear();
+  std::string Inside;
+  if (!runGit(Root, {"rev-parse", "--is-inside-work-tree"}, Inside) || trimGit(Inside) != "true")
+    return;
+  std::string Value;
+  if (runGit(Root, {"rev-parse", "HEAD"}, Value))
+    Snap.Commit = trimGit(Value);
+  if (runGit(Root, {"rev-parse", "--abbrev-ref", "HEAD"}, Value)) {
+    Snap.Branch = trimGit(Value);
+    if (Snap.Branch == "HEAD")
+      Snap.Branch.clear();
+  }
+  if (runGit(Root, {"describe", "--tags", "--exact-match", "HEAD"}, Value))
+    Snap.Tag = trimGit(Value);
+  if (runGit(Root, {"remote", "get-url", "origin"}, Value)) {
+    Snap.Repo = trimGit(Value);
+  } else if (runGit(Root, {"remote"}, Value)) {
+    std::string Remotes = trimGit(Value);
+    auto End = Remotes.find('\n');
+    std::string First = End == std::string::npos ? Remotes : Remotes.substr(0, End);
+    if (!First.empty() && runGit(Root, {"remote", "get-url", First}, Value))
+      Snap.Repo = trimGit(Value);
+  }
 }
 
 } // namespace
@@ -1360,6 +1500,7 @@ bool scanProject(const std::string& CompileDbDir, const std::string& Root,
     Store.rollback();
     return false;
   }
+  collectGitMeta(Root, Snap);
   if (!Store.replaceFiles(Snap.Files, Error)) {
     Store.rollback();
     return false;

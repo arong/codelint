@@ -131,6 +131,29 @@ bool endsWith(const std::string& Text, const std::string& Suffix) {
          Text.compare(Text.size() - Suffix.size(), Suffix.size(), Suffix) == 0;
 }
 
+bool parseFileLocal(const std::string& Text, std::string& Path, std::string& Rest) {
+  if (Text.rfind("macro:", 0) == 0)
+    return false;
+  size_t Colon = std::string::npos;
+  for (size_t I = 0; I < Text.size(); ++I) {
+    if (Text[I] != ':')
+      continue;
+    if (I + 1 < Text.size() && Text[I + 1] == ':') {
+      ++I;
+      continue;
+    }
+    if (I > 0 && Text[I - 1] == ':')
+      continue;
+    Colon = I;
+    break;
+  }
+  if (Colon == std::string::npos || Colon == 0 || Colon + 1 >= Text.size())
+    return false;
+  Path = Text.substr(0, Colon);
+  Rest = Text.substr(Colon + 1);
+  return Path.find('/') != std::string::npos || Path.find('.') != std::string::npos;
+}
+
 bool signatureHit(const SymbolRecord& Sym, const std::string& Text) {
   const std::string Nss = urnNss(Sym.Id);
   if (Nss == Text || endsWith(Nss, ":" + Text) || endsWith(Nss, Text))
@@ -446,6 +469,14 @@ bool IndexStore::readMeta(Snapshot& Snap, std::string& Error) const {
       Snap.Root = Value;
     else if (Key == "compile_db")
       Snap.CompileDb = Value;
+    else if (Key == "repo")
+      Snap.Repo = Value;
+    else if (Key == "branch")
+      Snap.Branch = Value;
+    else if (Key == "tag")
+      Snap.Tag = Value;
+    else if (Key == "commit")
+      Snap.Commit = Value;
     else if (Key == "translation_units")
       Snap.TranslationUnits = static_cast<unsigned>(std::stoul(Value));
     else if (Key == "translation_units_failed")
@@ -745,6 +776,39 @@ bool IndexStore::resolveSymbols(const std::string& Pattern, const std::string& C
     Where += " AND urn LIKE 'urn:codelint:cxx:%'";
 
   if (!Query.Glob) {
+    std::string LocalPath;
+    std::string LocalRest;
+    if (parseFileLocal(Query.Text, LocalPath, LocalRest)) {
+      std::string LocalName = LocalRest;
+      const size_t Paren = LocalRest.find('(');
+      if (Paren != std::string::npos)
+        LocalName = LocalRest.substr(0, Paren);
+      if (!LocalName.empty()) {
+        std::string Sql = std::string(kSymbolSelect) + Where +
+                          " AND (file=? OR definition_file=?) AND (name=? OR qualified_name=?) "
+                          "ORDER BY urn, config";
+        std::vector<std::string> LocalBinds = Binds;
+        LocalBinds.push_back(LocalPath);
+        LocalBinds.push_back(LocalPath);
+        LocalBinds.push_back(LocalName);
+        LocalBinds.push_back(LocalName);
+        if (!fetch(Sql, LocalBinds))
+          return false;
+        if (LocalRest.find('(') != std::string::npos) {
+          std::vector<SymbolRecord> Hits;
+          for (const SymbolRecord& Sym : Out) {
+            if (signatureHit(Sym, LocalRest) || signatureHit(Sym, Query.Text))
+              Hits.push_back(Sym);
+          }
+          Out.swap(Hits);
+        }
+        if (!Out.empty()) {
+          finish();
+          return true;
+        }
+      }
+    }
+
     std::string Sql = std::string(kSymbolSelect) + Where +
                       " AND (name=? OR qualified_name=?) ORDER BY urn, config";
     std::vector<std::string> NameBinds = Binds;
@@ -1012,7 +1076,8 @@ bool IndexStore::writeMeta(const Snapshot& Snap, std::string& Error) {
   bool Ok = put("format", std::to_string(kSnapshotFormat)) &&
             put("schema_version", std::to_string(kSchemaVersion)) &&
             put("snapshot_id", Snap.SnapshotId) && put("root", Snap.Root) &&
-            put("compile_db", Snap.CompileDb) &&
+            put("compile_db", Snap.CompileDb) && put("repo", Snap.Repo) &&
+            put("branch", Snap.Branch) && put("tag", Snap.Tag) && put("commit", Snap.Commit) &&
             put("translation_units", std::to_string(Snap.TranslationUnits)) &&
             put("translation_units_failed", std::to_string(Snap.TranslationUnitsFailed));
   sqlite3_finalize(Stmt);
@@ -1277,23 +1342,29 @@ bool IndexStore::writeMerged(const Snapshot& Snap, std::string& Error) {
   }
   sqlite3_finalize(Stmt);
 
-  // Rebuild symbol ownership from TU facts and merged USR/config.
+  // Rebuild symbol ownership from the final URNs each translation unit saw.
   if (!exec("DELETE FROM symbol_tus;", Error))
     return false;
-  if (sqlite3_prepare_v2(Db,
-                         "INSERT OR IGNORE INTO symbol_tus(symbol_id, tu_id) "
-                         "SELECT s.id, t.tu_id FROM symbols s JOIN tu_symbols t "
-                         "ON s.usr=t.usr AND s.config=t.config",
-                         -1, &Stmt, nullptr) != SQLITE_OK) {
+  if (sqlite3_prepare_v2(Db, "INSERT OR IGNORE INTO symbol_tus(symbol_id, tu_id) VALUES(?,?)", -1,
+                         &Stmt, nullptr) != SQLITE_OK) {
     Error = "cannot write symbol ownership";
     return false;
   }
-  bool Ok = sqlite3_step(Stmt) == SQLITE_DONE;
+  for (const SymbolOwner& Owner : Snap.SymbolOwners) {
+    auto Id = Ids.find(Owner.Config + "\n" + Owner.Urn);
+    if (Id == Ids.end())
+      continue;
+    sqlite3_reset(Stmt);
+    sqlite3_clear_bindings(Stmt);
+    sqlite3_bind_int64(Stmt, 1, Id->second);
+    sqlite3_bind_int64(Stmt, 2, Owner.TuId);
+    if (sqlite3_step(Stmt) != SQLITE_DONE) {
+      sqlite3_finalize(Stmt);
+      Error = "cannot write symbol ownership";
+      return false;
+    }
+  }
   sqlite3_finalize(Stmt);
-  if (!Ok) {
-    Error = "cannot write symbol ownership";
-    return false;
-  }
   return writeMeta(Snap, Error);
 }
 
