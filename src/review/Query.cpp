@@ -108,11 +108,10 @@ bool symbolHasTarget(IndexStore& Store, const SymbolRecord& Sym, const std::stri
   return std::find(Names.begin(), Names.end(), Target) != Names.end();
 }
 
-bool refInTarget(IndexStore& Store, const ReferenceRecord& Ref, const std::string& Target) {
+bool refInTarget(const ReferenceRecord& Ref, const std::string& Target) {
   if (Target.empty())
     return true;
-  std::string Name;
-  return Store.tuTarget(Ref.TuId, Name) && Name == Target;
+  return Ref.Target == Target;
 }
 
 const SymbolRecord* matchPeer(const std::vector<SymbolRecord>& Symbols, const std::string& Config) {
@@ -136,9 +135,8 @@ llvm::json::Object usageJson(IndexStore& Store, QueryCache& Cache, const Referen
   const SymbolRecord* Peer = matchPeer(Peers, Ref.Config);
   llvm::json::Object Obj;
   Obj["kind"] = Ref.Kind;
-  std::string RefTarget;
-  if (Store.tuTarget(Ref.TuId, RefTarget) && !RefTarget.empty())
-    Obj["target"] = RefTarget;
+  if (!Ref.Target.empty())
+    Obj["target"] = Ref.Target;
   Obj["file"] = Ref.File;
   Obj["line"] = static_cast<int64_t>(Ref.Line);
   Obj["column"] = static_cast<int64_t>(Ref.Column);
@@ -427,21 +425,17 @@ llvm::json::Object queryContext(IndexStore& Store, const Snapshot& Snap, QueryCa
   std::set<std::string> SeenCaller;
   std::set<std::string> SeenCallee;
   for (const ReferenceRecord& Ref : ToRefs) {
-    if (!refInTarget(Store, Ref, Request.Target))
+    if (!refInTarget(Ref, Request.Target))
       continue;
-    std::string RefTarget;
-    Store.tuTarget(Ref.TuId, RefTarget);
     std::string Key =
-        Ref.FromId + "@" + Ref.File + ":" + std::to_string(Ref.Line) + "@" + RefTarget;
+        Ref.FromId + "@" + Ref.File + ":" + std::to_string(Ref.Line) + "@" + Ref.Target;
     if (SeenCaller.insert(Key).second)
       Callers.push_back(Ref);
   }
   for (const ReferenceRecord& Ref : FromRefs) {
-    if (!refInTarget(Store, Ref, Request.Target))
+    if (!refInTarget(Ref, Request.Target))
       continue;
-    std::string RefTarget;
-    Store.tuTarget(Ref.TuId, RefTarget);
-    std::string Key = Ref.ToId + "@" + Ref.File + ":" + std::to_string(Ref.Line) + "@" + RefTarget;
+    std::string Key = Ref.ToId + "@" + Ref.File + ":" + std::to_string(Ref.Line) + "@" + Ref.Target;
     if (SeenCallee.insert(Key).second)
       Callees.push_back(Ref);
   }
@@ -536,7 +530,7 @@ llvm::json::Object symbolView(IndexStore& Store, const Snapshot& Snap, QueryCach
   else if (Relation == "usages")
     Store.refsTo(Ids, {}, Found);
   for (const ReferenceRecord& Ref : Found) {
-    if (refInTarget(Store, Ref, Target))
+    if (refInTarget(Ref, Target))
       Hits.push_back(Ref);
   }
   for (const ReferenceRecord& Ref : Hits)

@@ -47,7 +47,7 @@ Stored ids and result fields `id` and `symbol_id` stay full URNs such as `urn:co
 
 Resolution strips those optional prefixes, then tries an exact URN, then `qualified_name`, `name`, and a signature fragment. Input that contains `*` or `?` is matched as a glob against the URN body, the qualified name, and the short name. If nothing matched yet, `name` and `qualified_name` are searched as substrings. One URN keeps the previous behavior: `lookup --symbol` still returns callers and callees, and the same URN in several compile configurations still lists every target. `inspect`, `callers`, `callees`, and `usages` still require `--config` when that one URN spans configurations. Several different URNs return a candidate list with `ambiguous: true` and do not expand relations or attach source. `--limit` caps the candidate list. Zero matches remain an unknown-symbol error.
 
-Lookup results list the CMake targets that contain the symbol. Snapshot format 3 stores the include graph and per-TU facts used by incremental `scan`. A later `scan` reindexes only translation units whose source, include closure, or compile command changed, and adds `symbols(name)` and `symbols(qualified_name)` indexes when they are missing.
+Lookup results list the CMake targets that contain the symbol. Snapshot format 3 stores the include graph and per-TU facts used by incremental `scan`. A later `scan` reindexes only translation units whose source, include closure, or compile command changed, retries translation units that previously failed to parse, and adds `symbols(name)` and `symbols(qualified_name)` indexes when they are missing. Internal row ids such as `compile_units.id` stay inside the snapshot; callers use URNs.
 
 ## Compile commands
 

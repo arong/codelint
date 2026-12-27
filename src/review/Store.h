@@ -26,6 +26,7 @@ public:
   void close();
 
   bool hasSchema() const;
+  bool hasAutoIncrementUnits() const;
   bool readMeta(Snapshot& Snap, std::string& Error) const;
   bool loadFiles(std::vector<FileRecord>& Files, std::string& Error) const;
   bool loadCompileUnits(std::vector<CompileUnitRecord>& Units, std::string& Error) const;
@@ -61,6 +62,7 @@ public:
   bool prepareSchema(std::string& Error);
   bool writeMeta(const Snapshot& Snap, std::string& Error);
   bool upsertFile(const FileRecord& File, std::string& Error);
+  bool replaceFiles(const std::vector<FileRecord>& Files, std::string& Error);
   bool replaceTu(const TuFact& Fact, std::string& Error);
   bool deleteTu(int64_t TuId, std::string& Error);
   bool writeMerged(const Snapshot& Snap, std::string& Error);

@@ -197,6 +197,8 @@ IndexStore::~IndexStore() {
 
 void IndexStore::close() {
   if (Db) {
+    if (ReadOnly)
+      sqlite3_exec(Db, "ROLLBACK;", nullptr, nullptr, nullptr);
     sqlite3_close(Db);
     Db = nullptr;
   }
@@ -233,6 +235,10 @@ bool IndexStore::openRead(const std::string& Path, std::string& Error) {
   }
   sqlite3_busy_timeout(Db, 5000);
   sqlite3_exec(Db, "PRAGMA query_only=ON;", nullptr, nullptr, nullptr);
+  if (!exec("BEGIN;", Error)) {
+    close();
+    return false;
+  }
   if (!hasSchema()) {
     Error = "snapshot is not a SQLite review database; rescan the project";
     close();
@@ -277,6 +283,21 @@ bool IndexStore::hasSchema() const {
   return Ok;
 }
 
+bool IndexStore::hasAutoIncrementUnits() const {
+  sqlite3_stmt* Stmt = nullptr;
+  if (sqlite3_prepare_v2(
+          Db, "SELECT sql FROM sqlite_master WHERE type='table' AND name='compile_units'", -1,
+          &Stmt, nullptr) != SQLITE_OK)
+    return false;
+  bool Ok = false;
+  if (sqlite3_step(Stmt) == SQLITE_ROW) {
+    std::string Sql = columnText(Stmt, 0);
+    Ok = Sql.find("AUTOINCREMENT") != std::string::npos;
+  }
+  sqlite3_finalize(Stmt);
+  return Ok;
+}
+
 bool IndexStore::prepareSchema(std::string& Error) {
   const char* Sql = R"SQL(
 CREATE TABLE IF NOT EXISTS meta (
@@ -289,7 +310,7 @@ CREATE TABLE IF NOT EXISTS files (
   indexed INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS compile_units (
-  id INTEGER PRIMARY KEY,
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
   file TEXT NOT NULL,
   config TEXT NOT NULL,
   command_fingerprint TEXT NOT NULL,
@@ -298,7 +319,7 @@ CREATE TABLE IF NOT EXISTS compile_units (
   UNIQUE(file, config, command_fingerprint)
 );
 CREATE TABLE IF NOT EXISTS includes (
-  tu_id INTEGER NOT NULL,
+  tu_id INTEGER NOT NULL REFERENCES compile_units(id) ON DELETE CASCADE,
   included_file TEXT NOT NULL,
   PRIMARY KEY (tu_id, included_file)
 );
@@ -320,8 +341,8 @@ CREATE TABLE IF NOT EXISTS symbols (
   UNIQUE(urn, config)
 );
 CREATE TABLE IF NOT EXISTS symbol_tus (
-  symbol_id INTEGER NOT NULL,
-  tu_id INTEGER NOT NULL,
+  symbol_id INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
+  tu_id INTEGER NOT NULL REFERENCES compile_units(id) ON DELETE CASCADE,
   PRIMARY KEY (symbol_id, tu_id)
 );
 CREATE TABLE IF NOT EXISTS refs (
@@ -335,16 +356,16 @@ CREATE TABLE IF NOT EXISTS refs (
   line INTEGER,
   column INTEGER,
   config TEXT,
-  tu_id INTEGER
+  tu_id INTEGER REFERENCES compile_units(id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS gaps (
-  tu_id INTEGER,
+  tu_id INTEGER REFERENCES compile_units(id) ON DELETE CASCADE,
   kind TEXT,
   file TEXT,
   message TEXT
 );
 CREATE TABLE IF NOT EXISTS tu_symbols (
-  tu_id INTEGER NOT NULL,
+  tu_id INTEGER NOT NULL REFERENCES compile_units(id) ON DELETE CASCADE,
   usr TEXT NOT NULL,
   config TEXT NOT NULL,
   urn TEXT,
@@ -361,7 +382,7 @@ CREATE TABLE IF NOT EXISTS tu_symbols (
   defs TEXT
 );
 CREATE TABLE IF NOT EXISTS tu_refs (
-  tu_id INTEGER NOT NULL,
+  tu_id INTEGER NOT NULL REFERENCES compile_units(id) ON DELETE CASCADE,
   from_usr TEXT,
   to_usr TEXT NOT NULL,
   kind TEXT NOT NULL,
@@ -888,8 +909,10 @@ static bool loadRefs(sqlite3* Db, const char* Column, const std::vector<int64_t>
   if (SymbolIds.empty())
     return true;
   std::string Sql =
-      std::string(
-          "SELECT from_urn, to_urn, kind, file, line, column, config, tu_id FROM refs WHERE ") +
+      std::string("SELECT refs.from_urn, refs.to_urn, refs.kind, refs.file, refs.line, "
+                  "refs.column, refs.config, refs.tu_id, compile_units.target "
+                  "FROM refs LEFT JOIN compile_units ON compile_units.id = refs.tu_id "
+                  "WHERE refs.") +
       Column + " IN (";
   for (size_t I = 0; I < SymbolIds.size(); ++I) {
     if (I)
@@ -898,7 +921,7 @@ static bool loadRefs(sqlite3* Db, const char* Column, const std::vector<int64_t>
   }
   Sql += ")";
   if (!Kinds.empty()) {
-    Sql += " AND kind IN (";
+    Sql += " AND refs.kind IN (";
     for (size_t I = 0; I < Kinds.size(); ++I) {
       if (I)
         Sql += ",";
@@ -906,7 +929,7 @@ static bool loadRefs(sqlite3* Db, const char* Column, const std::vector<int64_t>
     }
     Sql += ")";
   }
-  Sql += " ORDER BY file, line, column";
+  Sql += " ORDER BY refs.file, refs.line, refs.column";
   sqlite3_stmt* Stmt = nullptr;
   if (sqlite3_prepare_v2(Db, Sql.c_str(), -1, &Stmt, nullptr) != SQLITE_OK)
     return false;
@@ -920,6 +943,7 @@ static bool loadRefs(sqlite3* Db, const char* Column, const std::vector<int64_t>
     Ref.Column = columnUint(Stmt, 5);
     Ref.Config = columnText(Stmt, 6);
     Ref.TuId = sqlite3_column_int64(Stmt, 7);
+    Ref.Target = columnText(Stmt, 8);
     Out.push_back(std::move(Ref));
   }
   sqlite3_finalize(Stmt);
@@ -1017,27 +1041,29 @@ bool IndexStore::upsertFile(const FileRecord& File, std::string& Error) {
   return Ok;
 }
 
-bool IndexStore::deleteTu(int64_t TuId, std::string& Error) {
-  sqlite3_stmt* Stmt = nullptr;
-  const char* Sqls[] = {
-      "DELETE FROM includes WHERE tu_id=?",  "DELETE FROM tu_symbols WHERE tu_id=?",
-      "DELETE FROM tu_refs WHERE tu_id=?",   "DELETE FROM gaps WHERE tu_id=?",
-      "DELETE FROM refs WHERE tu_id=?",      "DELETE FROM symbol_tus WHERE tu_id=?",
-      "DELETE FROM compile_units WHERE id=?"};
-  for (const char* Sql : Sqls) {
-    if (sqlite3_prepare_v2(Db, Sql, -1, &Stmt, nullptr) != SQLITE_OK) {
-      Error = "cannot delete translation unit facts";
+bool IndexStore::replaceFiles(const std::vector<FileRecord>& Files, std::string& Error) {
+  if (!exec("DELETE FROM files;", Error))
+    return false;
+  for (const FileRecord& File : Files) {
+    if (!upsertFile(File, Error))
       return false;
-    }
-    sqlite3_bind_int64(Stmt, 1, TuId);
-    bool Ok = sqlite3_step(Stmt) == SQLITE_DONE;
-    sqlite3_finalize(Stmt);
-    if (!Ok) {
-      Error = "cannot delete translation unit facts";
-      return false;
-    }
   }
   return true;
+}
+
+bool IndexStore::deleteTu(int64_t TuId, std::string& Error) {
+  sqlite3_stmt* Stmt = nullptr;
+  if (sqlite3_prepare_v2(Db, "DELETE FROM compile_units WHERE id=?", -1, &Stmt, nullptr) !=
+      SQLITE_OK) {
+    Error = "cannot delete translation unit facts";
+    return false;
+  }
+  sqlite3_bind_int64(Stmt, 1, TuId);
+  bool Ok = sqlite3_step(Stmt) == SQLITE_DONE;
+  sqlite3_finalize(Stmt);
+  if (!Ok)
+    Error = "cannot delete translation unit facts";
+  return Ok;
 }
 
 bool IndexStore::replaceTu(const TuFact& Fact, std::string& Error) {
@@ -1283,7 +1309,10 @@ bool IndexStore::writeGaps(const std::vector<GapRecord>& Gaps, std::string& Erro
   for (const GapRecord& Gap : Gaps) {
     sqlite3_reset(Stmt);
     sqlite3_clear_bindings(Stmt);
-    sqlite3_bind_int64(Stmt, 1, Gap.TuId);
+    if (Gap.TuId == 0)
+      sqlite3_bind_null(Stmt, 1);
+    else
+      sqlite3_bind_int64(Stmt, 1, Gap.TuId);
     bindText(Stmt, 2, Gap.Kind);
     bindText(Stmt, 3, Gap.File);
     bindText(Stmt, 4, Gap.Message);

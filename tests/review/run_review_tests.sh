@@ -840,6 +840,101 @@ printf '\n// header change\n' >> "$INC/include/shared.h"
 grep -q "reindexed 3 of 4" "$INC/scan3.err"
 "$TOOL" scan -p "$INC/build" --snapshot "$INC/build/review.db" --root "$INC" > "$INC/scan4.json" 2> "$INC/scan4.err"
 grep -q "reindexed 0 of 4" "$INC/scan4.err"
+python3 - "$INC" << 'PY'
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1] + "/build/review.db")
+sql = con.execute("select sql from sqlite_master where name='compile_units'").fetchone()[0]
+assert "AUTOINCREMENT" in sql, sql
+ids = {row[0]: row[1] for row in con.execute("select file, id from compile_units")}
+assert set(ids) == {"src/left.c", "src/right.c", "src/alone.c", "src/shared.c"}, ids
+print("autoincrement schema", ids)
+PY
+
+note "deleted translation unit leaves a hole and does not reuse the id"
+python3 - "$INC" << 'PY'
+import json, os, sqlite3, sys
+root = sys.argv[1]
+db = os.path.join(root, "build", "compile_commands.json")
+cmds = json.load(open(db))
+kept = [cmd for cmd in cmds if not cmd["file"].endswith("src/alone.c")]
+json.dump(kept, open(db, "w"))
+con = sqlite3.connect(os.path.join(root, "build", "review.db"))
+before = {row[0]: row[1] for row in con.execute("select file, id from compile_units")}
+open(os.path.join(root, "alone.id"), "w").write(str(before["src/alone.c"]))
+open(os.path.join(root, "max.id"), "w").write(str(max(before.values())))
+print("ids before delete", before)
+PY
+"$TOOL" scan -p "$INC/build" --snapshot "$INC/build/review.db" --root "$INC" > "$INC/scan5.json" 2> "$INC/scan5.err"
+python3 - "$INC" << 'PY'
+import os, sqlite3, sys
+root = sys.argv[1]
+con = sqlite3.connect(os.path.join(root, "build", "review.db"))
+after = {row[0]: row[1] for row in con.execute("select file, id from compile_units")}
+assert "src/alone.c" not in after, after
+assert after["src/left.c"] and after["src/right.c"] and after["src/shared.c"]
+files = {row[0] for row in con.execute("select path from files")}
+assert "src/alone.c" not in files, files
+gone = int(open(os.path.join(root, "alone.id")).read())
+assert gone not in after.values(), (gone, after)
+print("delete tu assertions passed", after)
+PY
+cat > "$INC/src/extra.c" << 'EOF'
+int extra(void) { return 4; }
+EOF
+python3 - "$INC" "$CC" << 'PY'
+import json, os, sys
+root, compiler = sys.argv[1], sys.argv[2]
+db = os.path.join(root, "build", "compile_commands.json")
+cmds = json.load(open(db))
+src = os.path.join(root, "src/extra.c")
+cmds.append({"directory": root, "file": src, "command": f"{compiler} -std=c11 -I{root}/include -c {src}"})
+json.dump(cmds, open(db, "w"))
+PY
+"$TOOL" scan -p "$INC/build" --snapshot "$INC/build/review.db" --root "$INC" > "$INC/scan6.json" 2> "$INC/scan6.err"
+grep -q "reindexed 1 of 4" "$INC/scan6.err"
+python3 - "$INC" << 'PY'
+import os, sqlite3, sys
+root = sys.argv[1]
+con = sqlite3.connect(os.path.join(root, "build", "review.db"))
+ids = {row[0]: row[1] for row in con.execute("select file, id from compile_units")}
+old_max = int(open(os.path.join(root, "max.id")).read())
+gone = int(open(os.path.join(root, "alone.id")).read())
+assert ids["src/extra.c"] > old_max, (ids, old_max)
+assert ids["src/extra.c"] != gone, ids
+print("new tu id", ids["src/extra.c"])
+PY
+
+note "failed translation unit is retried after a missing header appears"
+MISS="$WORKDIR/miss"
+mkdir -p "$MISS/include" "$MISS/src"
+cat > "$MISS/src/need.c" << 'EOF'
+#include "later.h"
+int need(void) { return later_value(); }
+EOF
+write_db "$MISS" "$CC" "-std=c11" src/need.c
+"$TOOL" scan -p "$MISS/build" --snapshot "$MISS/build/review.db" --root "$MISS" > "$MISS/scan1.json" 2> "$MISS/scan1.err"
+python3 - "$MISS" << 'PY'
+import json, sys
+scan = json.load(open(sys.argv[1] + "/scan1.json"))
+assert scan["translation_units_failed"] >= 1, scan
+print("missing header recorded")
+PY
+cat > "$MISS/include/later.h" << 'EOF'
+#pragma once
+int later_value(void);
+EOF
+"$TOOL" scan -p "$MISS/build" --snapshot "$MISS/build/review.db" --root "$MISS" > "$MISS/scan2.json" 2> "$MISS/scan2.err"
+grep -q "reindexed 1 of 1" "$MISS/scan2.err"
+python3 - "$MISS" << 'PY'
+import json, sqlite3, sys
+proj = sys.argv[1]
+scan = json.load(open(proj + "/scan2.json"))
+assert scan["translation_units_failed"] == 0, scan
+con = sqlite3.connect(proj + "/build/review.db")
+names = {row[0] for row in con.execute("select name from symbols")}
+assert "need" in names, names
+print("failed tu retry assertions passed")
+PY
 
 note "URN stability and file-local C symbols"
 URN="$WORKDIR/urn"

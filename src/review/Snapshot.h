@@ -42,6 +42,7 @@ struct ReferenceRecord {
   unsigned Column = 0;
   std::string Config;
   int64_t TuId = 0;
+  std::string Target;
 };
 
 struct GapRecord {
