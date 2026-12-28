@@ -103,7 +103,6 @@ class ReviewContext:
         self.compile_db_override = compile_db
         self.snapshot_override = snapshot
         self.lock = threading.Lock()
-        self.scanning = False
 
     def tool_path(self) -> Path:
         candidates: list[Path] = []
@@ -182,22 +181,18 @@ class ReviewContext:
     def scan(self) -> dict[str, Any]:
         snapshot = self.snapshot_path()
         snapshot.parent.mkdir(parents=True, exist_ok=True)
-        self.scanning = True
-        try:
-            result = self.run(
-                [
-                    "scan",
-                    "-p",
-                    str(self.compile_db_dir()),
-                    "--snapshot",
-                    str(snapshot),
-                    "--root",
-                    str(self.root),
-                ],
-                SCAN_TIMEOUT_SEC,
-            )
-        finally:
-            self.scanning = False
+        result = self.run(
+            [
+                "scan",
+                "-p",
+                str(self.compile_db_dir()),
+                "--snapshot",
+                str(snapshot),
+                "--root",
+                str(self.root),
+            ],
+            SCAN_TIMEOUT_SEC,
+        )
         result["root"] = str(self.root)
         result["compile_commands"] = str(self.compile_db_dir() / "compile_commands.json")
         return result
@@ -237,12 +232,16 @@ class ReviewContext:
 
         stored_db = Path(meta.get("compile_db") or "")
         try:
-            if stored_db and stored_db.resolve() != self.compile_db_dir():
-                return "snapshot compile database does not match the current build"
+            if stored_db:
+                if not stored_db.is_absolute():
+                    stored_db = self.root / stored_db
+                if stored_db.resolve() != self.compile_db_dir():
+                    return "snapshot compile database does not match the current build"
         except OSError:
             return "snapshot compile database cannot be resolved"
 
-        if compile_db.is_file() and compile_db.stat().st_mtime > snapshot.stat().st_mtime:
+        snapshot_mtime = snapshot.stat().st_mtime
+        if compile_db.is_file() and compile_db.stat().st_mtime > snapshot_mtime:
             return "compile_commands.json is newer than the snapshot"
 
         expected_units = compile_unit_files(compile_db, self.root)
@@ -255,6 +254,14 @@ class ReviewContext:
                 path = self.root / stored
             if not path.is_file():
                 return f"indexed file is missing: {stored}"
+            # System headers rarely change during a review session. Recheck
+            # their content only after the snapshot, and always hash project files.
+            if not is_under_root(path, self.root):
+                try:
+                    if path.stat().st_mtime <= snapshot_mtime:
+                        continue
+                except OSError:
+                    return f"indexed file is missing: {stored}"
             if file_sha256(path) != digest:
                 return f"indexed file changed: {stored}"
         return None
@@ -271,9 +278,7 @@ class ReviewContext:
             scanned = self.ensure_snapshot()
             snapshot = str(self.snapshot_path())
             result = self.run([*args, "--snapshot", snapshot], QUERY_TIMEOUT_SEC)
-            if refresh_if_stale and (
-                result.get("stale") or self.snapshot_stale_reason() is not None
-            ):
+            if refresh_if_stale and result.get("stale"):
                 scanned = self.scan()
                 result = self.run([*args, "--snapshot", snapshot], QUERY_TIMEOUT_SEC)
             if scanned is not None:
@@ -318,6 +323,14 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def is_under_root(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
 def in_test_directory(path: str) -> bool:
     parts = path.replace("\\", "/").split("/")
     return any(part in {"test", "tests"} for part in parts)
@@ -330,10 +343,11 @@ def compile_unit_files(compile_db: Path, root: Path) -> set[str]:
         source = Path(command.get("file") or "")
         if not source.is_absolute():
             source = Path(command.get("directory") or root) / source
+        resolved = source.resolve()
         try:
-            rel = str(source.resolve().relative_to(root))
+            rel = str(resolved.relative_to(root))
         except ValueError:
-            continue
+            rel = str(resolved)
         rel = rel.replace("\\", "/")
         if not in_test_directory(rel):
             files.add(rel)

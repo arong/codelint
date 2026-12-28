@@ -63,4 +63,4 @@ bash tests/review/run_review_tests.sh
 bash tests/review/run_mcp_tests.sh
 ```
 
-`run_mcp_tests.sh` starts `tools/cpp-review-mcp/server.py`, scans a generated fixture, and checks lookup, callers, and inspect.
+`run_mcp_tests.sh` starts `tools/cpp-review-mcp/server.py`, scans a generated fixture, and checks lookup, callers, callees, usages, inspect, diff, and snapshot refresh.

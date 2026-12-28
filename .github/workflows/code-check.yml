@@ -53,17 +53,17 @@ jobs:
                   ;;
               esac
               case "${file}" in
-                src/review/*|tests/review/run_review_tests.sh|tests/review/libevent_replay.py|tests/review/redis_incremental_replay.py|tests/review/run_libevent_replay.sh)
+                src/review/*|include/*|tests/review/*)
                   review=true
                   ;;
               esac
               case "${file}" in
-                tools/cpp-review-mcp/*|tests/review/run_mcp_tests.sh|.cursor/mcp.json)
+                tools/*|tests/review/*|.cursor/mcp.json|.cursor/rules/cpp-review-mcp.mdc)
                   mcp=true
                   ;;
               esac
               case "${file}" in
-                CMakeLists.txt|CMakePresets.json)
+                CMakeLists.txt|CMakePresets.json|.github/workflows/*)
                   plugin=true
                   review=true
                   mcp=true
