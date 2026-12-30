@@ -33,16 +33,29 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <map>
 #include <memory>
 #include <set>
 #include <sstream>
+#include <utility>
 
 namespace codelint {
 namespace review {
 namespace {
+
+bool readFileStamp(const std::string& AbsolutePath, int64_t& MtimeNs, uint64_t& Size) {
+  llvm::sys::fs::file_status Status;
+  if (llvm::sys::fs::status(AbsolutePath, Status))
+    return false;
+  Size = Status.getSize();
+  MtimeNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                Status.getLastModificationTime().time_since_epoch())
+                .count();
+  return true;
+}
 
 std::string hashText(llvm::StringRef Text) {
   auto Hash = llvm::SHA256::hash(
@@ -1366,6 +1379,25 @@ bool scanProject(const std::string& CompileDbDir, const std::string& Root,
     }
   }
 
+  std::map<std::string, std::pair<int64_t, uint64_t>> PreviousStats;
+  std::map<std::string, std::pair<int64_t, uint64_t>> CurrentStats;
+  if (Incremental && !Store.loadFileStats(PreviousStats, Error))
+    return false;
+
+  auto currentStamp = [&](const std::string& Rel, std::pair<int64_t, uint64_t>& Stamp) {
+    auto It = CurrentStats.find(Rel);
+    if (It != CurrentStats.end()) {
+      Stamp = It->second;
+      return true;
+    }
+    int64_t MtimeNs = 0;
+    uint64_t Size = 0;
+    if (!readFileStamp(absolutePath(Root, Rel), MtimeNs, Size))
+      return false;
+    Stamp = {MtimeNs, Size};
+    CurrentStats[Rel] = Stamp;
+    return true;
+  };
   std::map<std::string, std::string> CurrentHashes;
   auto currentHash = [&](const std::string& Rel) -> std::string {
     auto It = CurrentHashes.find(Rel);
@@ -1376,11 +1408,17 @@ bool scanProject(const std::string& CompileDbDir, const std::string& Root,
     return Hash;
   };
   auto fileChanged = [&](const std::string& Rel) {
+    auto Existing = ExistingFiles.find(Rel);
+    std::pair<int64_t, uint64_t> Stamp;
+    if (Existing != ExistingFiles.end() && currentStamp(Rel, Stamp)) {
+      auto Prev = PreviousStats.find(Rel);
+      if (Prev != PreviousStats.end() && Prev->second == Stamp)
+        return false;
+    }
     std::string Now = currentHash(Rel);
-    auto It = ExistingFiles.find(Rel);
-    if (It == ExistingFiles.end())
+    if (Existing == ExistingFiles.end())
       return Now.empty() ? false : true;
-    return Now.empty() || Now != It->second.Sha256;
+    return Now.empty() || Now != Existing->second.Sha256;
   };
 
   std::set<std::string> LiveKeys;
@@ -1407,6 +1445,53 @@ bool scanProject(const std::string& CompileDbDir, const std::string& Root,
     }
     if (DirtyTu)
       Dirty.push_back(I);
+  }
+
+  bool CompileUnitsUnchanged = Incremental && LiveKeys.size() == ExistingUnits.size();
+  if (CompileUnitsUnchanged) {
+    for (const auto& Item : ExistingUnits) {
+      if (!LiveKeys.count(Item.first)) {
+        CompileUnitsUnchanged = false;
+        break;
+      }
+    }
+  }
+  if (Incremental && CompileUnitsUnchanged && Dirty.empty()) {
+    Snap = ExistingMeta;
+    unsigned Files = 0;
+    unsigned Symbols = 0;
+    unsigned Tus = 0;
+    unsigned Failed = 0;
+    if (!Store.counts(Files, Symbols, Tus, Failed, Error))
+      return false;
+    Snap.FilesIndexed = Files;
+    Snap.SymbolCount = Symbols;
+    Snap.TranslationUnits = Tus;
+    Snap.TranslationUnitsFailed = Failed;
+    if (!Store.loadGaps(Snap.Gaps)) {
+      Error = "cannot read snapshot gaps";
+      return false;
+    }
+    bool StatsChanged = PreviousStats.size() != CurrentStats.size();
+    if (!StatsChanged) {
+      for (const auto& Item : CurrentStats) {
+        auto Prev = PreviousStats.find(Item.first);
+        if (Prev == PreviousStats.end() || Prev->second != Item.second) {
+          StatsChanged = true;
+          break;
+        }
+      }
+    }
+    if (StatsChanged && !CurrentStats.empty()) {
+      auto Merged = PreviousStats;
+      for (const auto& Item : CurrentStats)
+        Merged[Item.first] = Item.second;
+      if (!Store.writeFileStats(Merged, Error))
+        return false;
+    }
+    llvm::errs() << "reindexed " << Dirty.size() << " of " << Planned.size()
+                 << " translation units\n";
+    return true;
   }
 
   if (!Store.begin(Error))
@@ -1508,8 +1593,15 @@ bool scanProject(const std::string& CompileDbDir, const std::string& Root,
     Store.rollback();
     return false;
   }
+  std::map<std::string, std::pair<int64_t, uint64_t>> NextStats;
+  for (const FileRecord& File : Snap.Files) {
+    int64_t MtimeNs = 0;
+    uint64_t Size = 0;
+    if (readFileStamp(absolutePath(Root, File.Path), MtimeNs, Size))
+      NextStats[File.Path] = {MtimeNs, Size};
+  }
   if (!Store.writeMerged(Snap, Error) || !Store.writeGaps(Snap.Gaps, Error) ||
-      !Store.commit(Error)) {
+      !Store.writeFileStats(NextStats, Error) || !Store.commit(Error)) {
     Store.rollback();
     return false;
   }
