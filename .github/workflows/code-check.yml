@@ -10,13 +10,15 @@ jobs:
   detect-changes:
     runs-on: ubuntu-latest
     outputs:
-      business: ${{ steps.filter.outputs.business }}
+      plugin: ${{ steps.filter.outputs.plugin }}
+      review: ${{ steps.filter.outputs.review }}
+      mcp: ${{ steps.filter.outputs.mcp }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Detect business code changes
+      - name: Detect which test jobs to run
         id: filter
         shell: bash
         run: |
@@ -30,30 +32,58 @@ jobs:
             head="${GITHUB_SHA}"
           fi
 
+          plugin=false
+          review=false
+          mcp=false
+
           if [ -z "${base}" ] || [ "${base}" = "0000000000000000000000000000000000000000" ]; then
-            echo "No comparable base commit; running LLVM checks"
-            echo "business=true" >> "${GITHUB_OUTPUT}"
-            exit 0
-          fi
-
-          mapfile -t changed < <(git diff --name-only "${base}" "${head}")
-          echo "Changed files:"
-          printf '  %s\n' "${changed[@]+"${changed[@]}"}"
-
-          business=false
-          for file in "${changed[@]+"${changed[@]}"}"; do
-            if [[ "${file}" == src/* || "${file}" == include/* ]]; then
-              business=true
-              break
-            fi
-          done
-
-          echo "business=${business}" >> "${GITHUB_OUTPUT}"
-          if [ "${business}" = "true" ]; then
-            echo "Business code changed; LLVM checks will run"
+            echo "No comparable base commit; running plugin, review, and MCP checks"
+            plugin=true
+            review=true
+            mcp=true
           else
-            echo "No business code changes; skipping LLVM checks"
+            mapfile -t changed < <(git diff --name-only "${base}" "${head}")
+            echo "Changed files:"
+            printf '  %s\n' "${changed[@]+"${changed[@]}"}"
+
+            for file in "${changed[@]+"${changed[@]}"}"; do
+              case "${file}" in
+                src/codelint_plugin/*|src/review/*|include/*|tests/lit_style_tests_v2/*|tests/run_lit_tests.sh|tests/CodeLintTest/*)
+                  plugin=true
+                  ;;
+              esac
+              case "${file}" in
+                src/review/*|include/*|tests/review/*)
+                  review=true
+                  ;;
+              esac
+              case "${file}" in
+                tools/*|tests/review/*|.cursor/mcp.json|.cursor/rules/cpp-review-mcp.mdc)
+                  mcp=true
+                  ;;
+              esac
+              case "${file}" in
+                CMakeLists.txt|CMakePresets.json|.github/workflows/*)
+                  plugin=true
+                  review=true
+                  mcp=true
+                  ;;
+              esac
+            done
           fi
+
+          # MCP wraps the review CLI, so a CLI change also reruns MCP tests.
+          if [ "${review}" = "true" ]; then
+            mcp=true
+          fi
+
+          {
+            echo "plugin=${plugin}"
+            echo "review=${review}"
+            echo "mcp=${mcp}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "plugin=${plugin} review=${review} mcp=${mcp}"
 
   whitespace:
     runs-on: ubuntu-latest
@@ -137,7 +167,7 @@ jobs:
 
   build-and-test:
     needs: detect-changes
-    if: needs.detect-changes.outputs.business == 'true'
+    if: needs.detect-changes.outputs.plugin == 'true'
     runs-on: ubuntu-latest
     container: ubuntu:22.04
     strategy:
@@ -202,17 +232,6 @@ jobs:
           chmod +x tests/run_lit_tests.sh
           bash tests/run_lit_tests.sh
 
-      - name: Run cpp-review-context tests
-        run: |
-          if [ "${LLVM_VERSION}" = "21" ]; then
-            export CXX=clang++-21
-            export CC=clang-21
-          else
-            export CXX=clang++-15
-            export CC=clang-15
-          fi
-          bash tests/review/run_review_tests.sh
-
       - name: Verify plugin loads (LLVM 15 compatibility check)
         if: matrix.llvm_version == 15
         run: |
@@ -268,3 +287,104 @@ jobs:
             $src_files 2>&1 | tee codelint_output.txt
 
           echo "✅ Codelint checks completed"
+
+  review-context:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.review == 'true'
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    strategy:
+      matrix:
+        llvm_version: [15, 21]
+      fail-fast: false
+    env:
+      LLVM_VERSION: ${{ matrix.llvm_version }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential cmake make git wget lsb-release software-properties-common gnupg \
+            libzstd-dev libxml2-dev libedit-dev libncurses-dev zlib1g-dev \
+            git curl zip unzip ca-certificates pkg-config python3
+
+          git config --global --add safe.directory /__w/codelint/codelint
+
+          if [ "${LLVM_VERSION}" = "21" ]; then
+            wget -4 https://apt.llvm.org/llvm.sh
+            chmod +x llvm.sh
+            ./llvm.sh 21
+          fi
+
+          apt-get install -y --no-install-recommends \
+            llvm-${LLVM_VERSION}-dev \
+            clang-${LLVM_VERSION} \
+            libclang-${LLVM_VERSION}-dev \
+            libsqlite3-dev
+
+      - name: Configure CMake
+        run: |
+          cmake -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DLLVM_DIR=/usr/lib/llvm-${LLVM_VERSION}/lib/cmake/llvm
+
+      - name: Build cpp-review-context
+        run: cmake --build build --target cpp-review-context -j$(nproc)
+
+      - name: Run cpp-review-context tests
+        run: |
+          if [ "${LLVM_VERSION}" = "21" ]; then
+            export CXX=clang++-21
+            export CC=clang-21
+          else
+            export CXX=clang++-15
+            export CC=clang-15
+          fi
+          bash tests/review/run_review_tests.sh
+
+  mcp-test:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.mcp == 'true'
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    env:
+      LLVM_VERSION: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential cmake make git wget lsb-release software-properties-common gnupg \
+            libzstd-dev libxml2-dev libedit-dev libncurses-dev zlib1g-dev \
+            git curl zip unzip ca-certificates pkg-config python3
+
+          git config --global --add safe.directory /__w/codelint/codelint
+
+          apt-get install -y --no-install-recommends \
+            llvm-15-dev \
+            clang-15 \
+            libclang-15-dev \
+            libsqlite3-dev
+
+      - name: Configure CMake
+        run: |
+          cmake -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DLLVM_DIR=/usr/lib/llvm-15/lib/cmake/llvm
+
+      - name: Build cpp-review-context
+        run: cmake --build build --target cpp-review-context -j$(nproc)
+
+      - name: Run MCP tests
+        run: |
+          export CXX=clang++-15
+          export CC=clang-15
+          bash tests/review/run_mcp_tests.sh

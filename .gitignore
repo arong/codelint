@@ -35,6 +35,7 @@ package-output/
 .cache
 .sisyphus
 llvm-project/
+**/__pycache__/
 
 # Test / Coverage
 coverage_report/

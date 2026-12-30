@@ -55,3 +55,12 @@ void test() {
 - Include `// CHECK-FIXES:` for expected auto-fix output
 
 See `lit_style_tests_v2/README.md` for full details.
+
+## Review Context Tests
+
+```bash
+bash tests/review/run_review_tests.sh
+bash tests/review/run_mcp_tests.sh
+```
+
+`run_mcp_tests.sh` starts `tools/cpp-review-mcp/server.py`, scans a generated fixture, and checks lookup, callers, callees, usages, inspect, diff, and snapshot refresh.

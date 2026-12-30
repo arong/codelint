@@ -2,7 +2,7 @@
 
 Repository index: [readme.md](../readme.md).
 
-`cpp-review-context` gives an AI code reviewer C/C++ context that a diff or a single file does not contain: signatures, definitions, and the call sites in other files. It does not call a model and it does not replace clangd. The existing reviewer still walks the repository; this tool answers "what else does this code touch?"
+`cpp-review-context` gives an AI code reviewer C/C++ context that a diff or a single file does not contain: signatures, definitions, and the call sites in other files. It does not call a model and it does not replace clangd. The existing reviewer still walks the repository; this tool answers "what else does this code touch?" Cursor agents can call the same commands through the [MCP server](cpp-review-mcp.md).
 
 Full-repository review is the main path. Incremental review uses the same snapshot and only changes the starting lines.
 
