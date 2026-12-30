@@ -42,7 +42,7 @@ Override with `CPP_REVIEW_CONTEXT`, `CPP_REVIEW_COMPILE_DB`, `CPP_REVIEW_SNAPSHO
 | `cpp_review_usages` | `usages` |
 | `cpp_review_diff` | `diff` |
 
-Lookup tools create the snapshot when it is missing. Before reuse, the server checks the snapshot root, compile database, schema, project file hashes, and `compile_commands.json`. Indexed files outside the project root are hashed again only when their mtime is newer than the snapshot. If any of those no longer match, it rescans. If a result is `stale`, the server rescans once and retries. `cpp_review_scan` with `refresh: true` rebuilds the snapshot after source or compile-command changes. `cpp_review_diff` defaults to `origin/main`, then `main`, so a committed feature branch still shows the review range.
+Lookup tools create the snapshot when it is missing. Before reuse, the server checks the snapshot root, compile database, schema, and `compile_commands.json`. Queries do not pre-hash the whole source tree; the CLI reports `stale` for the files in that result. If the snapshot is missing, those cheap checks fail, or a result is `stale`, the server rescans once and retries. Concurrent queries that find a missing or stale snapshot wait on one scan. Multiple processes share `review.db.scan.lock` beside the snapshot, so a second server waits for that scan instead of starting another. `cpp_review_scan` with `refresh: true` rebuilds the snapshot after source or compile-command changes, and joins a scan that is already running. `cpp_review_diff` defaults to `origin/main`, then `main`, so a committed feature branch still shows the review range.
 
 The first scan of this repository indexes the review CLI itself and can take a few minutes. Run it once before an agent session if you want the first lookup to return immediately:
 
@@ -56,4 +56,4 @@ The first scan of this repository indexes the review CLI itself and can take a f
 bash tests/review/run_mcp_tests.sh
 ```
 
-The script starts the stdio server, lists tools, scans a generated C++ fixture, and checks lookup, callers, callees, usages, inspect, diff, Content-Length frames, and snapshot refresh.
+The script starts the stdio server, lists tools, scans a generated C++ fixture, and checks lookup, callers, callees, usages, inspect, diff, Content-Length frames, and snapshot refresh. With a current snapshot it also checks that consecutive lookups do not rescan, a source edit scans at most once, two server processes can query a missing or stale snapshot without a database lock error, `compile_commands.json` still invalidates the snapshot, ping returns during a tool call, and parallel lookups are not serialized.

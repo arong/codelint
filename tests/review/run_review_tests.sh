@@ -845,6 +845,29 @@ urns = {row[0] for row in con.execute("select urn from symbols where name='share
 assert urns == {"urn:codelint:c:shared_value()"}, urns
 print("initial incremental urns", urns)
 PY
+
+note "unchanged incremental scan keeps snapshot_id"
+python3 - "$INC" << 'PY'
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1] + "/build/review.db")
+sid = con.execute("select value from meta where key='snapshot_id'").fetchone()[0]
+assert sid, sid
+open(sys.argv[1] + "/snapshot.id", "w").write(sid)
+print("snapshot_id before unchanged scan", sid)
+PY
+"$TOOL" scan -p "$INC/build" --snapshot "$INC/build/review.db" --root "$INC" > "$INC/scan_noop.json" 2> "$INC/scan_noop.err"
+grep -q "reindexed 0" "$INC/scan_noop.err"
+python3 - "$INC" << 'PY'
+import json, sqlite3, sys
+proj = sys.argv[1]
+before = open(proj + "/snapshot.id").read()
+scan = json.load(open(proj + "/scan_noop.json"))
+assert scan["snapshot_id"] == before, (scan.get("snapshot_id"), before)
+con = sqlite3.connect(proj + "/build/review.db")
+after = con.execute("select value from meta where key='snapshot_id'").fetchone()[0]
+assert after == before, (after, before)
+print("unchanged scan assertions passed")
+PY
 printf '\n// left change\n' >> "$INC/src/left.c"
 "$TOOL" scan -p "$INC/build" --snapshot "$INC/build/review.db" --root "$INC" > "$INC/scan2.json" 2> "$INC/scan2.err"
 grep -q "reindexed 1 of 4" "$INC/scan2.err"
