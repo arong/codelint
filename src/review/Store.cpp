@@ -8,6 +8,8 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <cstdint>
+#include <exception>
 #include <sstream>
 
 namespace codelint {
@@ -1395,6 +1397,73 @@ bool IndexStore::writeGaps(const std::vector<GapRecord>& Gaps, std::string& Erro
   }
   sqlite3_finalize(Stmt);
   return true;
+}
+
+bool IndexStore::loadFileStats(std::map<std::string, std::pair<int64_t, uint64_t>>& Stats,
+                               std::string& Error) const {
+  Stats.clear();
+  sqlite3_stmt* Stmt = nullptr;
+  if (sqlite3_prepare_v2(Db, "SELECT value FROM meta WHERE key='file_stats'", -1, &Stmt, nullptr) !=
+      SQLITE_OK) {
+    Error = "cannot read file stats";
+    return false;
+  }
+  std::string Blob;
+  const int Rc = sqlite3_step(Stmt);
+  if (Rc == SQLITE_ROW)
+    Blob = columnText(Stmt, 0);
+  sqlite3_finalize(Stmt);
+  if (Rc != SQLITE_ROW && Rc != SQLITE_DONE) {
+    Error = "cannot read file stats";
+    return false;
+  }
+  size_t Start = 0;
+  while (Start < Blob.size()) {
+    size_t End = Blob.find('\n', Start);
+    if (End == std::string::npos)
+      End = Blob.size();
+    const std::string Line = Blob.substr(Start, End - Start);
+    Start = End + 1;
+    if (Line.empty())
+      continue;
+    const size_t Tab1 = Line.find('\t');
+    if (Tab1 == std::string::npos)
+      continue;
+    const size_t Tab2 = Line.find('\t', Tab1 + 1);
+    if (Tab2 == std::string::npos)
+      continue;
+    const std::string Path = Line.substr(Tab2 + 1);
+    if (Path.empty())
+      continue;
+    try {
+      const int64_t Mtime = std::stoll(Line.substr(0, Tab1));
+      const uint64_t Size =
+          static_cast<uint64_t>(std::stoull(Line.substr(Tab1 + 1, Tab2 - Tab1 - 1)));
+      Stats[Path] = {Mtime, Size};
+    } catch (const std::exception&) {
+      continue;
+    }
+  }
+  return true;
+}
+
+bool IndexStore::writeFileStats(const std::map<std::string, std::pair<int64_t, uint64_t>>& Stats,
+                                std::string& Error) {
+  std::ostringstream Blob;
+  for (const auto& Item : Stats)
+    Blob << Item.second.first << '\t' << Item.second.second << '\t' << Item.first << '\n';
+  sqlite3_stmt* Stmt = nullptr;
+  if (sqlite3_prepare_v2(Db, "INSERT OR REPLACE INTO meta(key, value) VALUES('file_stats', ?)", -1,
+                         &Stmt, nullptr) != SQLITE_OK) {
+    Error = "cannot write file stats";
+    return false;
+  }
+  bindText(Stmt, 1, Blob.str());
+  const bool Ok = sqlite3_step(Stmt) == SQLITE_DONE;
+  sqlite3_finalize(Stmt);
+  if (!Ok)
+    Error = "cannot write file stats";
+  return Ok;
 }
 
 bool IndexStore::counts(unsigned& Files, unsigned& Symbols, unsigned& Tus, unsigned& Failed,

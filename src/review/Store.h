@@ -55,6 +55,10 @@ public:
   bool refsFrom(const std::vector<int64_t>& SymbolIds, const std::vector<std::string>& Kinds,
                 std::vector<ReferenceRecord>& Out) const;
   bool loadGaps(std::vector<GapRecord>& Gaps) const;
+  bool loadFileStats(std::map<std::string, std::pair<int64_t, uint64_t>>& Stats,
+                     std::string& Error) const;
+  bool writeFileStats(const std::map<std::string, std::pair<int64_t, uint64_t>>& Stats,
+                      std::string& Error);
 
   bool begin(std::string& Error);
   bool commit(std::string& Error);
