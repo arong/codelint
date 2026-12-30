@@ -103,8 +103,18 @@ class ReviewContext:
         self.compile_db_override = compile_db
         self.snapshot_override = snapshot
         self.lock = threading.Lock()
+        self._resolved_tool: Path | None = None
+        self._cheap_check_cache: tuple[tuple[Any, ...], str | None] | None = None
 
     def tool_path(self) -> Path:
+        cached = self._resolved_tool
+        if cached is not None and cached.is_file() and os.access(cached, os.X_OK):
+            return cached
+        resolved = self._resolve_tool_path()
+        self._resolved_tool = resolved
+        return resolved
+
+    def _preferred_tool_candidates(self) -> list[Path]:
         candidates: list[Path] = []
         if self.tool_override:
             candidates.append(Path(self.tool_override))
@@ -112,12 +122,21 @@ class ReviewContext:
         if env_tool:
             candidates.append(Path(env_tool))
         candidates.append(self.root / "build" / "bin" / "cpp-review-context")
-        which = shutil.which("cpp-review-context")
-        if which:
-            candidates.append(Path(which))
-        for candidate in candidates:
+        return candidates
+
+    def _resolve_tool_path(self) -> Path:
+        preferred = self._preferred_tool_candidates()
+        for candidate in preferred:
             if candidate.is_file() and os.access(candidate, os.X_OK):
                 return candidate.resolve()
+        # shutil.which() is expensive on some hosts. Use it only when the
+        # explicit path, CPP_REVIEW_CONTEXT, and build/bin are all missing.
+        if all(not candidate.exists() for candidate in preferred):
+            which = shutil.which("cpp-review-context")
+            if which:
+                candidate = Path(which)
+                if candidate.is_file() and os.access(candidate, os.X_OK):
+                    return candidate.resolve()
         raise FileNotFoundError(
             "cpp-review-context is not built. Run cmake --build build "
             "--target cpp-review-context, or set CPP_REVIEW_CONTEXT."
@@ -197,7 +216,33 @@ class ReviewContext:
         result["compile_commands"] = str(self.compile_db_dir() / "compile_commands.json")
         return result
 
-    def snapshot_stale_reason(self) -> str | None:
+    def _file_stamp(self, path: Path) -> tuple[int, int] | None:
+        try:
+            info = path.stat()
+        except OSError:
+            return None
+        return (info.st_mtime_ns, info.st_size)
+
+    def _cheap_check_key(self) -> tuple[Any, ...]:
+        snapshot = self.snapshot_path()
+        compile_db = self.compile_db_dir() / "compile_commands.json"
+        return (
+            str(snapshot),
+            self._file_stamp(snapshot),
+            str(compile_db),
+            self._file_stamp(compile_db),
+        )
+
+    def snapshot_cheap_stale_reason(self) -> str | None:
+        key = self._cheap_check_key()
+        cached = self._cheap_check_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        reason = self._snapshot_cheap_stale_reason()
+        self._cheap_check_cache = (key, reason)
+        return reason
+
+    def _snapshot_cheap_stale_reason(self) -> str | None:
         snapshot = self.snapshot_path()
         if not snapshot.is_file():
             return "snapshot is missing"
@@ -212,7 +257,6 @@ class ReviewContext:
                 row[0]
                 for row in con.execute("SELECT file FROM compile_units")
             }
-            files = list(con.execute("SELECT path, sha256 FROM files"))
         except sqlite3.Error:
             return "snapshot metadata cannot be read"
         finally:
@@ -247,6 +291,24 @@ class ReviewContext:
         expected_units = compile_unit_files(compile_db, self.root)
         if expected_units != units:
             return "compile_commands.json no longer matches the snapshot"
+        return None
+
+    def snapshot_stale_reason(self) -> str | None:
+        reason = self._snapshot_cheap_stale_reason()
+        if reason:
+            return reason
+        snapshot = self.snapshot_path()
+        snapshot_mtime = snapshot.stat().st_mtime
+        try:
+            con = sqlite3.connect(f"file:{snapshot}?mode=ro", uri=True)
+        except sqlite3.Error:
+            return "snapshot cannot be opened"
+        try:
+            files = list(con.execute("SELECT path, sha256 FROM files"))
+        except sqlite3.Error:
+            return "snapshot metadata cannot be read"
+        finally:
+            con.close()
 
         for stored, digest in files:
             path = Path(stored)
@@ -275,11 +337,20 @@ class ReviewContext:
 
     def query(self, args: list[str], refresh_if_stale: bool = True) -> dict[str, Any]:
         with self.lock:
-            scanned = self.ensure_snapshot()
+            scanned = None
+            cheap_reason = self.snapshot_cheap_stale_reason()
+            # Missing snapshot, schema, root, or compile-db changes still need a
+            # scan before the CLI can answer. Source-file hashes stay off this path.
+            if cheap_reason:
+                log(f"rescanning snapshot: {cheap_reason}")
+                scanned = self.scan()
+                self._cheap_check_cache = None
             snapshot = str(self.snapshot_path())
             result = self.run([*args, "--snapshot", snapshot], QUERY_TIMEOUT_SEC)
             if refresh_if_stale and result.get("stale"):
+                log("rescanning snapshot: query reported stale")
                 scanned = self.scan()
+                self._cheap_check_cache = None
                 result = self.run([*args, "--snapshot", snapshot], QUERY_TIMEOUT_SEC)
             if scanned is not None:
                 result["scan"] = {
