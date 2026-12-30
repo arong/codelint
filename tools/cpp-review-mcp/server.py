@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -12,8 +14,9 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 SERVER_NAME = "cpp-review-context"
 SERVER_VERSION = "0.1.0"
@@ -27,6 +30,7 @@ SUPPORTED_PROTOCOLS = {
 
 SCAN_TIMEOUT_SEC = 600
 QUERY_TIMEOUT_SEC = 60
+SCAN_LOCK_POLL_SEC = 0.05
 
 INSTRUCTIONS = (
     "Use these tools for C/C++ definitions, callers, callees, and usages. "
@@ -102,17 +106,23 @@ class ReviewContext:
         self.tool_override = tool
         self.compile_db_override = compile_db
         self.snapshot_override = snapshot
-        self.lock = threading.Lock()
+        self._tool_lock = threading.Lock()
+        self._cache_lock = threading.Lock()
+        self._scan_cv = threading.Condition()
+        self._scan_in_progress = False
+        self._last_scan_result: dict[str, Any] | None = None
+        self._last_scan_error: BaseException | None = None
         self._resolved_tool: Path | None = None
         self._cheap_check_cache: tuple[tuple[Any, ...], str | None] | None = None
 
     def tool_path(self) -> Path:
-        cached = self._resolved_tool
-        if cached is not None and cached.is_file() and os.access(cached, os.X_OK):
-            return cached
-        resolved = self._resolve_tool_path()
-        self._resolved_tool = resolved
-        return resolved
+        with self._tool_lock:
+            cached = self._resolved_tool
+            if cached is not None and cached.is_file() and os.access(cached, os.X_OK):
+                return cached
+            resolved = self._resolve_tool_path()
+            self._resolved_tool = resolved
+            return resolved
 
     def _preferred_tool_candidates(self) -> list[Path]:
         candidates: list[Path] = []
@@ -170,6 +180,10 @@ class ReviewContext:
         if env_snapshot:
             return Path(env_snapshot).resolve()
         return (self.compile_db_dir() / "review.db").resolve()
+
+    def scan_lock_path(self) -> Path:
+        snapshot = self.snapshot_path()
+        return snapshot.with_name(snapshot.name + ".scan.lock")
 
     def run(self, args: list[str], timeout: int) -> dict[str, Any]:
         tool = self.tool_path()
@@ -234,13 +248,18 @@ class ReviewContext:
         )
 
     def snapshot_cheap_stale_reason(self) -> str | None:
-        key = self._cheap_check_key()
-        cached = self._cheap_check_cache
-        if cached is not None and cached[0] == key:
-            return cached[1]
-        reason = self._snapshot_cheap_stale_reason()
-        self._cheap_check_cache = (key, reason)
-        return reason
+        with self._cache_lock:
+            key = self._cheap_check_key()
+            cached = self._cheap_check_cache
+            if cached is not None and cached[0] == key:
+                return cached[1]
+            reason = self._snapshot_cheap_stale_reason()
+            self._cheap_check_cache = (key, reason)
+            return reason
+
+    def _invalidate_cheap_check(self) -> None:
+        with self._cache_lock:
+            self._cheap_check_cache = None
 
     def _snapshot_cheap_stale_reason(self) -> str | None:
         snapshot = self.snapshot_path()
@@ -328,50 +347,249 @@ class ReviewContext:
                 return f"indexed file changed: {stored}"
         return None
 
+    def _scan_wait_timeout(self) -> RuntimeError:
+        return RuntimeError(
+            f"timed out after {SCAN_TIMEOUT_SEC}s waiting for snapshot scan"
+        )
+
+    def _open_scan_lock(self) -> int:
+        path = self.scan_lock_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            return os.open(str(path), os.O_CREAT | os.O_RDWR, 0o644)
+        except OSError as exc:
+            raise RuntimeError(f"snapshot scan lock failed: {exc}") from exc
+
+    def _try_flock_exclusive(self, fd: int) -> bool:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+        except OSError as exc:
+            if exc.errno in {errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK}:
+                return False
+            raise
+
+    def _foreign_scan_running(self) -> bool:
+        fd = self._open_scan_lock()
+        try:
+            if self._try_flock_exclusive(fd):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                return False
+            return True
+        finally:
+            os.close(fd)
+
+    def _wait_for_scan_lock_release(self, deadline: float) -> None:
+        fd = self._open_scan_lock()
+        try:
+            while True:
+                if self._try_flock_exclusive(fd):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    return
+                if time.monotonic() >= deadline:
+                    raise self._scan_wait_timeout()
+                time.sleep(SCAN_LOCK_POLL_SEC)
+        finally:
+            os.close(fd)
+
+    def _acquire_scan_lock(self, deadline: float) -> tuple[int, bool]:
+        fd = self._open_scan_lock()
+        waited = False
+        try:
+            while True:
+                if self._try_flock_exclusive(fd):
+                    return fd, waited
+                waited = True
+                if time.monotonic() >= deadline:
+                    raise self._scan_wait_timeout()
+                time.sleep(SCAN_LOCK_POLL_SEC)
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def _release_scan_lock(self, fd: int) -> None:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    def _raise_last_scan_error(self) -> None:
+        error = self._last_scan_error
+        if error is None:
+            return
+        if isinstance(error, Exception):
+            raise error
+        raise RuntimeError(str(error)) from error
+
+    def wait_until_scans_idle(self) -> tuple[bool, dict[str, Any] | None]:
+        deadline = time.monotonic() + SCAN_TIMEOUT_SEC
+        waited = False
+        joined: dict[str, Any] | None = None
+        while True:
+            with self._scan_cv:
+                while self._scan_in_progress:
+                    waited = True
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise self._scan_wait_timeout()
+                    self._scan_cv.wait(timeout=remaining)
+                if waited:
+                    self._raise_last_scan_error()
+                    joined = self._last_scan_result
+            if self._foreign_scan_running():
+                waited = True
+                self._wait_for_scan_lock_release(deadline)
+                self._invalidate_cheap_check()
+                continue
+            return waited, joined
+
+    def _finish_scan(
+        self,
+        result: dict[str, Any] | None,
+        error: BaseException | None,
+    ) -> None:
+        with self._scan_cv:
+            self._last_scan_result = result
+            self._last_scan_error = error
+            self._scan_in_progress = False
+            self._scan_cv.notify_all()
+
+    def run_or_join_scan(
+        self,
+        reason: str,
+        *,
+        refresh: bool = False,
+        current_reason: Callable[[], str | None] | None = None,
+        reuse_after_wait: bool = True,
+    ) -> dict[str, Any] | None:
+        deadline = time.monotonic() + SCAN_TIMEOUT_SEC
+        with self._scan_cv:
+            if self._scan_in_progress:
+                while self._scan_in_progress:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise self._scan_wait_timeout()
+                    self._scan_cv.wait(timeout=remaining)
+                self._raise_last_scan_error()
+                return self._last_scan_result
+            self._scan_in_progress = True
+            self._last_scan_result = None
+            self._last_scan_error = None
+
+        fd: int | None = None
+        result: dict[str, Any] | None = None
+        error: BaseException | None = None
+        try:
+            fd, waited_for_lock = self._acquire_scan_lock(deadline)
+            self._invalidate_cheap_check()
+            checker = current_reason or (
+                self.snapshot_cheap_stale_reason
+                if not refresh
+                else self.snapshot_stale_reason
+            )
+            skip = False
+            # Another process finished a scan while this one waited for the lock.
+            if reuse_after_wait and waited_for_lock and checker() is None:
+                log("joined snapshot scan from another process")
+                skip = True
+            elif not refresh and checker() is None:
+                skip = True
+            if not skip:
+                log(f"rescanning snapshot: {reason}")
+                result = self.scan()
+                self._invalidate_cheap_check()
+        except BaseException as exc:
+            error = exc
+            raise
+        finally:
+            if fd is not None:
+                self._release_scan_lock(fd)
+            self._finish_scan(result, error)
+        return result
+
     def ensure_snapshot(self, refresh: bool = False) -> dict[str, Any] | None:
-        reason = "refresh requested" if refresh else self.snapshot_stale_reason()
+        waited, joined = self.wait_until_scans_idle()
+        if waited and joined is not None and not refresh:
+            return joined
+        if refresh:
+            if waited and self.snapshot_stale_reason() is None:
+                return joined
+            return self.run_or_join_scan(
+                "refresh requested",
+                refresh=True,
+                current_reason=self.snapshot_stale_reason,
+            )
+        reason = self.snapshot_stale_reason()
         if reason:
-            log(f"rescanning snapshot: {reason}")
-            return self.scan()
-        return None
+            return self.run_or_join_scan(
+                reason,
+                refresh=False,
+                current_reason=self.snapshot_stale_reason,
+            )
+        return joined if waited else None
 
     def query(self, args: list[str], refresh_if_stale: bool = True) -> dict[str, Any]:
-        with self.lock:
-            scanned = None
-            cheap_reason = self.snapshot_cheap_stale_reason()
-            # Missing snapshot, schema, root, or compile-db changes still need a
-            # scan before the CLI can answer. Source-file hashes stay off this path.
-            if cheap_reason:
-                log(f"rescanning snapshot: {cheap_reason}")
-                scanned = self.scan()
-                self._cheap_check_cache = None
-            snapshot = str(self.snapshot_path())
-            result = self.run([*args, "--snapshot", snapshot], QUERY_TIMEOUT_SEC)
-            if refresh_if_stale and result.get("stale"):
-                log("rescanning snapshot: query reported stale")
-                scanned = self.scan()
-                self._cheap_check_cache = None
+        waited, joined = self.wait_until_scans_idle()
+        scanned = joined if waited else None
+        cheap_reason = self.snapshot_cheap_stale_reason()
+        # Missing snapshot, schema, root, or compile-db changes still need a
+        # scan before the CLI can answer. Source-file hashes stay off this path.
+        if cheap_reason:
+            scanned = self.run_or_join_scan(
+                cheap_reason,
+                refresh=False,
+                current_reason=self.snapshot_cheap_stale_reason,
+            )
+        snapshot = str(self.snapshot_path())
+        result = self.run([*args, "--snapshot", snapshot], QUERY_TIMEOUT_SEC)
+        if refresh_if_stale and result.get("stale"):
+            waited_for_stale, joined_stale = self.wait_until_scans_idle()
+            if waited_for_stale:
+                if joined_stale is not None:
+                    scanned = joined_stale
                 result = self.run([*args, "--snapshot", snapshot], QUERY_TIMEOUT_SEC)
-            if scanned is not None:
-                result["scan"] = {
-                    "snapshot_id": scanned.get("snapshot_id"),
-                    "files_indexed": scanned.get("files_indexed"),
-                    "symbols": scanned.get("symbols"),
-                    "translation_units_failed": scanned.get("translation_units_failed"),
-                    "gaps": scanned.get("gaps"),
-                }
-            return result
+            # Join a scan already in flight. If that snapshot is still stale, or
+            # no scan was running, this process performs the one rescan.
+            if (not waited_for_stale) or result.get("stale"):
+                scanned = self.run_or_join_scan(
+                    "query reported stale",
+                    refresh=True,
+                    current_reason=self.snapshot_cheap_stale_reason,
+                )
+                result = self.run([*args, "--snapshot", snapshot], QUERY_TIMEOUT_SEC)
+        if scanned is not None:
+            result["scan"] = {
+                "snapshot_id": scanned.get("snapshot_id"),
+                "files_indexed": scanned.get("files_indexed"),
+                "symbols": scanned.get("symbols"),
+                "translation_units_failed": scanned.get("translation_units_failed"),
+                "gaps": scanned.get("gaps"),
+            }
+        return result
 
     def scan_tool(self, refresh: bool = True) -> dict[str, Any]:
-        with self.lock:
-            scanned = self.ensure_snapshot(refresh=refresh)
-            if scanned is not None:
-                return scanned
-            return {
-                "snapshot": str(self.snapshot_path()),
-                "skipped": True,
-                "reason": "snapshot is current; pass refresh=true to rescan",
-            }
+        skipped = {
+            "snapshot": str(self.snapshot_path()),
+            "skipped": True,
+            "reason": "snapshot is current; pass refresh=true to rescan",
+        }
+        if not refresh:
+            scanned = self.ensure_snapshot(refresh=False)
+            return scanned if scanned is not None else skipped
+        waited, joined = self.wait_until_scans_idle()
+        if waited:
+            if joined is not None:
+                return joined
+            if self.snapshot_stale_reason() is None:
+                return {
+                    "snapshot": str(self.snapshot_path()),
+                    "joined": True,
+                    "reason": "joined an in-progress snapshot scan",
+                }
+        scanned = self.ensure_snapshot(refresh=True)
+        return scanned if scanned is not None else skipped
 
     def default_diff_base(self) -> str | None:
         for candidate in ("origin/main", "main"):
@@ -669,8 +887,7 @@ class Server:
 
     def warmup(self) -> None:
         try:
-            with self.context.lock:
-                scanned = self.context.ensure_snapshot()
+            scanned = self.context.ensure_snapshot()
             if scanned is not None:
                 log(
                     "warmup scan "
