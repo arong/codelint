@@ -10,6 +10,14 @@ namespace codelint {
 namespace review {
 namespace {
 
+bool startsWith(llvm::StringRef Text, llvm::StringRef Prefix) {
+  return Text.size() >= Prefix.size() && Text.substr(0, Prefix.size()) == Prefix;
+}
+
+bool endsWith(llvm::StringRef Text, llvm::StringRef Suffix) {
+  return Text.size() >= Suffix.size() && Text.substr(Text.size() - Suffix.size()) == Suffix;
+}
+
 std::string slashPath(std::string Path) {
   for (char& C : Path) {
     if (C == '\\')
@@ -24,9 +32,9 @@ std::string slashPath(std::string Path) {
 
 bool globMatch(llvm::StringRef Pattern, llvm::StringRef Path) {
   while (!Pattern.empty()) {
-    if (Pattern.startswith("**")) {
+    if (startsWith(Pattern, "**")) {
       Pattern = Pattern.drop_front(2);
-      if (Pattern.startswith("/"))
+      if (startsWith(Pattern, "/"))
         Pattern = Pattern.drop_front();
       if (Pattern.empty())
         return true;
@@ -91,7 +99,7 @@ std::string sidecarPath(const std::string& SnapshotPath, llvm::StringRef Suffix)
 
 std::string defaultSocketPath(const std::string& SnapshotPath) {
   llvm::StringRef Path(SnapshotPath);
-  if (Path.endswith(".db"))
+  if (endsWith(Path, ".db"))
     return std::string(Path.drop_back(3)) + ".sock";
   return SnapshotPath + ".sock";
 }
@@ -209,10 +217,10 @@ bool PathPolicy::acceptsHash(const std::string& Path) const {
 
 bool PathPolicy::acceptsWatch(const std::string& Path) const {
   const std::string Rel = relative(Path);
-  if (Rel == CompileDbFile || llvm::StringRef(Rel).endswith("/compile_commands.json"))
+  if (Rel == CompileDbFile || endsWith(Rel, "/compile_commands.json"))
     return true;
   llvm::StringRef Raw = slashPath(Path);
-  if (Raw == CompileDbFile || Raw.endswith("/compile_commands.json"))
+  if (Raw == CompileDbFile || endsWith(Raw, "/compile_commands.json"))
     return true;
   return acceptsHash(Path);
 }
