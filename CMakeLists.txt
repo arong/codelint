@@ -163,6 +163,8 @@ if(CODELINT_BUILD_REVIEW_CONTEXT)
         src/review/Query.cpp
         src/review/QueryEngine.cpp
         src/review/PathPolicy.cpp
+        src/review/ReviewServer.cpp
+        src/review/ReviewClient.cpp
     )
     target_include_directories(cpp-review-context PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/review
@@ -192,6 +194,8 @@ if(CODELINT_BUILD_REVIEW_CONTEXT)
     else()
         target_link_libraries(cpp-review-context PRIVATE ${SQLite3_LIBRARY})
     endif()
+    find_package(Threads REQUIRED)
+    target_link_libraries(cpp-review-context PRIVATE Threads::Threads)
     set_target_properties(cpp-review-context PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
     )

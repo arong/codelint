@@ -1,6 +1,8 @@
 #include "PathPolicy.h"
 #include "Query.h"
 #include "QueryEngine.h"
+#include "ReviewClient.h"
+#include "ReviewServer.h"
 #include "Scanner.h"
 #include "Snapshot.h"
 #include "Store.h"
@@ -20,10 +22,13 @@ void usage() {
       << "cpp-review-context: C/C++ context for AI code review\n\n"
       << "  cpp-review-context scan -p <build-dir> --snapshot <file> [--root <dir>]\n"
          "      [--include <glob>] [--exclude <glob>]\n"
+      << "  cpp-review-context serve -p <build-dir> --snapshot <file> [--root <dir>]\n"
+         "      [--include <glob>] [--exclude <glob>]\n"
       << "  cpp-review-context lookup --snapshot <file> --file <path> [--lines A:B] "
          "[--include-source]\n"
       << "  cpp-review-context lookup --snapshot <file> --symbol <name>\n"
       << "  cpp-review-context lookup --snapshot <file> --batch -\n"
+      << "  cpp-review-context lookup --server <socket> --file <path> [--lines A:B]\n"
       << "  cpp-review-context inspect <name> --snapshot <file> [--config <id>] [--target <name>]\n"
       << "  cpp-review-context usages|callers|callees <name> --snapshot <file> [--limit N] "
          "[--target <name>]\n"
@@ -59,6 +64,7 @@ int main(int argc, char** argv) {
   const std::string Command = argv[1];
   std::string CompileDb;
   std::string SnapshotPath;
+  std::string ServerPath;
   std::string Root;
   std::string File;
   std::string Lines;
@@ -84,6 +90,9 @@ int main(int argc, char** argv) {
         return fail(Error);
     } else if (Arg == "--snapshot") {
       if (!takeValue(I, argc, argv, SnapshotPath, Error))
+        return fail(Error);
+    } else if (Arg == "--server") {
+      if (!takeValue(I, argc, argv, ServerPath, Error))
         return fail(Error);
     } else if (Arg == "--root") {
       if (!takeValue(I, argc, argv, Root, Error))
@@ -142,14 +151,14 @@ int main(int argc, char** argv) {
     }
   }
 
-  if (SnapshotPath.empty())
+  const bool QueryCommand = Command == "lookup" || Command == "inspect" || Command == "usages" ||
+                            Command == "callers" || Command == "callees" || Command == "diff";
+  if (SnapshotPath.empty() && !(QueryCommand && !ServerPath.empty()))
     return fail("--snapshot is required");
 
   codelint::review::QueryBudget Budget{Limit, MaxBytes};
 
-  if (Command == "scan") {
-    if (CompileDb.empty())
-      return fail("scan requires -p <build-dir>");
+  auto resolveRoot = [&]() {
     if (Root.empty()) {
       llvm::SmallString<256> Cwd;
       llvm::sys::fs::current_path(Cwd);
@@ -157,6 +166,10 @@ int main(int argc, char** argv) {
     }
     llvm::SmallString<256> AbsRoot(Root);
     llvm::sys::fs::make_absolute(AbsRoot);
+    Root = std::string(AbsRoot);
+  };
+
+  auto loadStoredPolicy = [&]() {
     if (!IncludeSet && !ExcludeSet && llvm::sys::fs::exists(SnapshotPath)) {
       codelint::review::IndexStore Store;
       codelint::review::Snapshot Existing;
@@ -167,12 +180,18 @@ int main(int argc, char** argv) {
         Excludes = Existing.PathExcludes;
       }
     }
-    const codelint::review::PathPolicy Policy = codelint::review::PathPolicy::create(
-        std::string(AbsRoot), SnapshotPath, Includes, Excludes);
+  };
+
+  if (Command == "scan") {
+    if (CompileDb.empty())
+      return fail("scan requires -p <build-dir>");
+    resolveRoot();
+    loadStoredPolicy();
+    const codelint::review::PathPolicy Policy =
+        codelint::review::PathPolicy::create(Root, SnapshotPath, Includes, Excludes);
     codelint::review::Snapshot Snap;
     std::string Error;
-    if (!codelint::review::scanProject(CompileDb, std::string(AbsRoot), SnapshotPath, Policy, Snap,
-                                       Error))
+    if (!codelint::review::scanProject(CompileDb, Root, SnapshotPath, Policy, Snap, Error))
       return fail(Error);
     llvm::json::Array Gaps;
     for (const auto& Gap : Snap.Gaps)
@@ -189,6 +208,131 @@ int main(int argc, char** argv) {
         {"translation_units_failed", static_cast<int64_t>(Snap.TranslationUnitsFailed)},
         {"gaps", std::move(Gaps)}});
     return 0;
+  }
+
+  if (Command == "serve") {
+    if (CompileDb.empty())
+      return fail("serve requires -p <build-dir>");
+    resolveRoot();
+    loadStoredPolicy();
+    llvm::SmallString<256> AbsCompileDb(CompileDb);
+    llvm::sys::fs::make_absolute(AbsCompileDb);
+    llvm::SmallString<256> AbsSnapshot(SnapshotPath);
+    llvm::sys::fs::make_absolute(AbsSnapshot);
+    const std::string SocketPath = codelint::review::defaultSocketPath(std::string(AbsSnapshot));
+    const codelint::review::PathPolicy Policy = codelint::review::PathPolicy::create(
+        Root, std::string(AbsSnapshot), Includes, Excludes, SocketPath);
+    codelint::review::ReviewServerOptions Options;
+    Options.CompileDb = std::string(AbsCompileDb);
+    Options.Root = Root;
+    Options.SnapshotPath = std::string(AbsSnapshot);
+    Options.SocketPath = SocketPath;
+    Options.Policy = Policy;
+    std::string Error;
+    if (!codelint::review::runReviewServer(Options, Error))
+      return fail(Error);
+    return 0;
+  }
+
+  auto printServerResult = [&](llvm::json::Object Request) -> int {
+    Request["limit"] = static_cast<int64_t>(Limit);
+    Request["max_bytes"] = static_cast<int64_t>(MaxBytes);
+    llvm::json::Value Response(nullptr);
+    std::string Error;
+    if (!codelint::review::queryServer(ServerPath, Request, Response, Error))
+      return fail(Error);
+    const llvm::json::Object* Obj = Response.getAsObject();
+    if (!Obj)
+      return fail("review server returned a non-object JSON value");
+    if (auto Message = Obj->getString("error"))
+      return fail(Message->str());
+    printJson(Response);
+    return 0;
+  };
+
+  if (!ServerPath.empty()) {
+    if (!QueryCommand)
+      return fail("--server is only valid for query commands");
+    if (Command == "lookup") {
+      if (Batch == "-") {
+        std::string Line;
+        while (std::getline(std::cin, Line)) {
+          if (Line.empty())
+            continue;
+          llvm::Expected<llvm::json::Value> Parsed = llvm::json::parse(Line);
+          if (!Parsed)
+            return fail("batch line is not JSON");
+          const llvm::json::Object* Obj = Parsed->getAsObject();
+          if (!Obj)
+            return fail("batch line must be a JSON object");
+          llvm::json::Object Request{{"command", "lookup"}};
+          if (auto Id = Obj->getString("id"))
+            Request["id"] = Id->str();
+          if (auto FileName = Obj->getString("file"))
+            Request["file"] = FileName->str();
+          if (auto Sym = Obj->getString("symbol"))
+            Request["symbol"] = Sym->str();
+          if (auto Source = Obj->getBoolean("include_source"))
+            Request["include_source"] = *Source;
+          if (auto Cfg = Obj->getString("config"))
+            Request["config"] = Cfg->str();
+          if (auto TargetName = Obj->getString("target"))
+            Request["target"] = TargetName->str();
+          if (const llvm::json::Array* Range = Obj->getArray("lines"))
+            Request["lines"] = llvm::json::Array(*Range);
+          const int Status = printServerResult(std::move(Request));
+          if (Status != 0)
+            return Status;
+        }
+        return 0;
+      }
+
+      llvm::json::Object Request{{"command", "lookup"}};
+      if (!File.empty())
+        Request["file"] = File;
+      const std::string SymbolId = Symbol.empty() ? Positional : Symbol;
+      if (!SymbolId.empty())
+        Request["symbol"] = SymbolId;
+      if (!Config.empty())
+        Request["config"] = Config;
+      if (!Target.empty())
+        Request["target"] = Target;
+      if (IncludeSource)
+        Request["include_source"] = true;
+      if (!Lines.empty()) {
+        auto Colon = Lines.find(':');
+        if (Colon == std::string::npos)
+          return fail("--lines must look like START:END");
+        Request["lines"] =
+            llvm::json::Array{static_cast<int64_t>(std::stoul(Lines.substr(0, Colon))),
+                              static_cast<int64_t>(std::stoul(Lines.substr(Colon + 1)))};
+      }
+      return printServerResult(std::move(Request));
+    }
+
+    if (Command == "inspect" || Command == "usages" || Command == "callers" ||
+        Command == "callees") {
+      if (Positional.empty())
+        return fail(Command + " requires a symbol id");
+      llvm::json::Object Request{{"command", Command}, {"symbol", Positional}};
+      if (!Config.empty())
+        Request["config"] = Config;
+      if (!Target.empty())
+        Request["target"] = Target;
+      return printServerResult(std::move(Request));
+    }
+
+    if (Command == "diff") {
+      llvm::json::Object Request{{"command", "diff"}};
+      if (!Base.empty())
+        Request["base"] = Base;
+      return printServerResult(std::move(Request));
+    }
+  }
+
+  if (!QueryCommand) {
+    usage();
+    return fail("unknown command " + Command);
   }
 
   codelint::review::QueryEngine Engine;
