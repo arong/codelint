@@ -888,6 +888,32 @@ printf '\n// header change\n' >> "$INC/include/shared.h"
 grep -q "reindexed 3 of 4" "$INC/scan3.err"
 "$TOOL" scan -p "$INC/build" --snapshot "$INC/build/review.db" --root "$INC" > "$INC/scan4.json" 2> "$INC/scan4.err"
 grep -q "reindexed 0 of 4" "$INC/scan4.err"
+
+note "timestamp-preserving rewrite still reindexes on incremental scan"
+python3 - "$INC" << 'PY'
+import os, sys
+path = sys.argv[1] + "/src/alone.c"
+before = os.stat(path)
+text = open(path).read()
+assert "return 3;" in text, text
+open(path, "w").write(text.replace("return 3;", "return 9;"))
+os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+after = os.stat(path)
+assert after.st_size == before.st_size, (after.st_size, before.st_size)
+assert after.st_mtime_ns == before.st_mtime_ns, (after.st_mtime_ns, before.st_mtime_ns)
+print("rewrote alone.c with preserved size and mtime")
+PY
+"$TOOL" scan -p "$INC/build" --snapshot "$INC/build/review.db" --root "$INC" > "$INC/scan_mtime.json" 2> "$INC/scan_mtime.err"
+grep -q "reindexed 1 of 4" "$INC/scan_mtime.err"
+python3 - "$INC" "$TOOL" << 'PY'
+import json, subprocess, sys
+proj, tool = sys.argv[1], sys.argv[2]
+inspected = json.loads(subprocess.check_output(
+    [tool, "inspect", "alone", "--snapshot", proj + "/build/review.db"], text=True))
+assert "return 9;" in inspected.get("source", ""), inspected
+print("timestamp-preserving incremental scan assertions passed")
+PY
+
 python3 - "$INC" << 'PY'
 import sqlite3, sys
 con = sqlite3.connect(sys.argv[1] + "/build/review.db")
@@ -1482,6 +1508,39 @@ inspected = json.loads(subprocess.check_output(
     [tool, "inspect", "get_speed", "--server", sock], text=True))
 assert "return 7;" in inspected.get("source", ""), inspected
 print("server refresh assertions passed")
+PY
+
+note "server hash fallback reindexes a timestamp-preserving rewrite"
+# Stop the watcher-backed server so the next serve must hash indexed files.
+cleanup_serve
+python3 - "$SERVE" << 'PY'
+import os, sys
+path = sys.argv[1] + "/src/vehicle.c"
+before = os.stat(path)
+text = open(path).read()
+assert "return 7;" in text, text
+open(path, "w").write(text.replace("return 7;", "return 8;"))
+os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+after = os.stat(path)
+assert after.st_size == before.st_size, (after.st_size, before.st_size)
+assert after.st_mtime_ns == before.st_mtime_ns, (after.st_mtime_ns, before.st_mtime_ns)
+print("rewrote vehicle.c with preserved size and mtime")
+PY
+"$TOOL" serve -p "$SERVE/build" --snapshot "$SERVE/build/review.db" --root "$SERVE" \
+  > "$SERVE/serve_mtime.out" 2> "$SERVE/serve_mtime.err" &
+SERVE_PID=$!
+python3 - "$SERVE" "$TOOL" << 'PY'
+import json, os, subprocess, sys, time
+proj, tool = sys.argv[1], sys.argv[2]
+sock = proj + "/build/review.sock"
+deadline = time.time() + 30
+while time.time() < deadline and not os.path.exists(sock):
+    time.sleep(0.05)
+assert os.path.exists(sock), open(proj + "/serve_mtime.err").read()
+inspected = json.loads(subprocess.check_output(
+    [tool, "inspect", "get_speed", "--server", sock], text=True))
+assert "return 8;" in inspected.get("source", ""), inspected
+print("timestamp-preserving server hash fallback assertions passed")
 PY
 
 note "two --server clients can query at once"

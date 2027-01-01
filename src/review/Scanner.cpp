@@ -1399,10 +1399,13 @@ bool scanProject(const std::string& CompileDbDir, const std::string& Root,
       return false;
     auto Existing = ExistingFiles.find(Rel);
     std::pair<int64_t, uint64_t> Stamp;
-    if (Existing != ExistingFiles.end() && currentStamp(Rel, Stamp)) {
+    const bool HaveStamp = currentStamp(Rel, Stamp);
+    // mtime+size is only a cheap hint. Matching stamp is not proof that the
+    // file is unchanged; a timestamp-preserving rewrite must still reindex.
+    if (Existing != ExistingFiles.end() && HaveStamp) {
       auto Prev = PreviousStats.find(Rel);
-      if (Prev != PreviousStats.end() && Prev->second == Stamp)
-        return false;
+      if (Prev != PreviousStats.end() && Prev->second.second != Stamp.second)
+        return true;
     }
     std::string Now = currentHash(Rel);
     if (Existing == ExistingFiles.end())
