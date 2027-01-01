@@ -154,6 +154,20 @@ if(CODELINT_BUILD_REVIEW_CONTEXT)
         endif()
     endif()
 
+    # libfswatch is dual-licensed GPL-3.0 / Apache-2.0; this project uses Apache-2.0.
+    include(FetchContent)
+    set(BUILD_LIBS_ONLY ON CACHE BOOL "Build libfswatch only" FORCE)
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build shared libraries" FORCE)
+    set(USE_NLS OFF CACHE BOOL "Use NLS" FORCE)
+    set(BUILD_TESTING OFF CACHE BOOL "Build the testing tree" FORCE)
+    FetchContent_Declare(
+        fswatch
+        GIT_REPOSITORY https://github.com/emcrisostomo/fswatch.git
+        GIT_TAG 1.22.0
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(fswatch)
+
     add_executable(cpp-review-context
         src/review/main.cpp
         src/review/Scanner.cpp
@@ -163,6 +177,7 @@ if(CODELINT_BUILD_REVIEW_CONTEXT)
         src/review/Query.cpp
         src/review/QueryEngine.cpp
         src/review/PathPolicy.cpp
+        src/review/FileWatch.cpp
         src/review/ReviewServer.cpp
         src/review/ReviewClient.cpp
     )
@@ -195,7 +210,7 @@ if(CODELINT_BUILD_REVIEW_CONTEXT)
         target_link_libraries(cpp-review-context PRIVATE ${SQLite3_LIBRARY})
     endif()
     find_package(Threads REQUIRED)
-    target_link_libraries(cpp-review-context PRIVATE Threads::Threads)
+    target_link_libraries(cpp-review-context PRIVATE Threads::Threads libfswatch)
     set_target_properties(cpp-review-context PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
     )

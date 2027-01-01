@@ -1,5 +1,6 @@
 #include "ReviewServer.h"
 
+#include "FileWatch.h"
 #include "Query.h"
 #include "QueryEngine.h"
 #include "Scanner.h"
@@ -220,6 +221,7 @@ public:
     }
     if (!refreshIndex(/*Force=*/false, Error))
       return false;
+    startWatcher();
     return bindSocket(Error);
   }
 
@@ -269,15 +271,81 @@ public:
 
     std::unique_lock<std::mutex> Guard(WorkerMutex);
     WorkerCv.wait(Guard, [&ActiveWorkers]() { return ActiveWorkers == 0; });
+    Watch.stop();
     closeSocket();
     return Error.empty();
   }
 
   ~ReviewServer() {
+    Watch.stop();
     closeSocket();
   }
 
 private:
+  void startWatcher() {
+    std::string WatchError;
+    const std::string CompileDbFile = Options.CompileDb + "/compile_commands.json";
+    if (!Watch.start(Options.Root, CompileDbFile, Options.Policy, WatchError)) {
+      llvm::errs() << "warning: file watcher failed to start";
+      if (!WatchError.empty())
+        llvm::errs() << ": " << WatchError;
+      llvm::errs() << "; falling back to content hashes\n";
+      WatchFailed = true;
+    }
+    // Events that happened while the server was down are not in the dirty set.
+    NeedHashFallback = true;
+  }
+
+  bool indexedHashesChanged(std::string& Error) {
+    IndexStore Store;
+    Snapshot Snap;
+    if (!Store.openRead(Options.SnapshotPath, Error) || !Store.readMeta(Snap, Error))
+      return true;
+    std::vector<FileRecord> Files;
+    if (!Store.loadFiles(Files, Error))
+      return true;
+    for (const FileRecord& File : Files) {
+      if (!Options.Policy.acceptsHash(File.Path) && !Options.Policy.acceptsWatch(File.Path))
+        continue;
+      const std::string Now = sha256File(absolutePath(Options.Root, File.Path));
+      if (Now != File.Sha256)
+        return true;
+    }
+    const std::string CompileDbFile = Options.CompileDb + "/compile_commands.json";
+    if (!llvm::sys::fs::exists(CompileDbFile))
+      return true;
+    return false;
+  }
+
+  bool refreshBeforeAnswer(std::string& Error) {
+    const bool WatcherDown = WatchFailed || !Watch.running();
+    const bool Overflowed = Watch.overflowed();
+    const bool HashFallback = WatcherDown || NeedHashFallback || Overflowed;
+
+    std::set<std::string> Dirty;
+    bool CompileDbDirty = false;
+    bool TakenOverflow = false;
+    Watch.take(Dirty, CompileDbDirty, TakenOverflow);
+
+    bool NeedScan = CompileDbDirty || !Dirty.empty();
+    const std::string CheapReason = snapshotCheapStaleReason(Options);
+    if (!CheapReason.empty())
+      NeedScan = true;
+
+    if (HashFallback) {
+      std::string HashError;
+      if (indexedHashesChanged(HashError))
+        NeedScan = true;
+      NeedHashFallback = false;
+    }
+
+    if (!NeedScan)
+      return true;
+    if (!refreshIndex(/*Force=*/true, Error))
+      return false;
+    return true;
+  }
+
   bool refreshIndex(bool Force, std::string& Error) {
     std::unique_lock<std::mutex> Lock(ScanMutex);
     ScanCv.wait(Lock, [this]() { return !Scanning; });
@@ -394,10 +462,10 @@ private:
 
   llvm::json::Object answer(const llvm::json::Object& Request) {
     std::string Error;
-    // Step 3 has no watcher: hash and incremental-scan before every answer.
-    if (!refreshIndex(/*Force=*/true, Error))
+    if (!refreshBeforeAnswer(Error))
       return errorObject(Error);
 
+    // Re-open the read-only snapshot after any incremental scan.
     QueryEngine Engine;
     if (!Engine.open(Options.SnapshotPath, Error))
       return errorObject(Error);
@@ -453,10 +521,13 @@ private:
   }
 
   ReviewServerOptions Options;
+  FileWatch Watch;
   int ListenFd = -1;
   std::mutex ScanMutex;
   std::condition_variable ScanCv;
   bool Scanning = false;
+  bool WatchFailed = false;
+  bool NeedHashFallback = true;
   std::string LastScanError;
 };
 

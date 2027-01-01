@@ -15,8 +15,9 @@ struct ReviewServerOptions {
   PathPolicy Policy;
 };
 
-// Listens on a Unix socket, refreshes the snapshot before each query, and
-// answers with the same JSON the local CLI prints. Blocks until SIGINT/SIGTERM.
+// Listens on a Unix socket, watches the project tree, refreshes the snapshot
+// before each query when files are dirty, and answers with the same JSON the
+// local CLI prints. Blocks until SIGINT/SIGTERM.
 bool runReviewServer(const ReviewServerOptions& Options, std::string& Error);
 
 } // namespace review
