@@ -121,6 +121,9 @@ struct Snapshot {
   std::string Branch;
   std::string Tag;
   std::string Commit;
+  std::vector<std::string> PathIncludes;
+  std::vector<std::string> PathExcludes;
+  bool HasPathPolicy = false;
   std::vector<FileRecord> Files;
   std::vector<SymbolRecord> Symbols;
   std::vector<ReferenceRecord> References;

@@ -162,6 +162,7 @@ if(CODELINT_BUILD_REVIEW_CONTEXT)
         src/review/Urn.cpp
         src/review/Query.cpp
         src/review/QueryEngine.cpp
+        src/review/PathPolicy.cpp
     )
     target_include_directories(cpp-review-context PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/review

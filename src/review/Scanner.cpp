@@ -1,5 +1,6 @@
 #include "Scanner.h"
 
+#include "PathPolicy.h"
 #include "Store.h"
 #include "Urn.h"
 
@@ -815,24 +816,6 @@ std::string cmakeTarget(llvm::StringRef Output) {
   return Target;
 }
 
-bool inTestDirectory(llvm::StringRef Path) {
-  std::string Norm = Path.str();
-  for (char& C : Norm) {
-    if (C == '\\')
-      C = '/';
-  }
-  llvm::StringRef Rest(Norm);
-  while (!Rest.empty()) {
-    auto Split = Rest.split('/');
-    if (Split.first == "test" || Split.first == "tests")
-      return true;
-    if (Split.second == Rest)
-      break;
-    Rest = Split.second;
-  }
-  return false;
-}
-
 std::string commandFingerprint(const clang::tooling::CompileCommand& Cmd) {
   std::string Joined = normalizePath("", Cmd.Directory);
   Joined.push_back('\x1f');
@@ -1272,7 +1255,8 @@ void collectGitMeta(const std::string& Root, Snapshot& Snap) {
 } // namespace
 
 bool scanProject(const std::string& CompileDbDir, const std::string& Root,
-                 const std::string& SnapshotPath, Snapshot& Snap, std::string& Error) {
+                 const std::string& SnapshotPath, const PathPolicy& Policy, Snapshot& Snap,
+                 std::string& Error) {
   std::string DbError;
   std::unique_ptr<clang::tooling::CompilationDatabase> Db =
       clang::tooling::CompilationDatabase::loadFromDirectory(CompileDbDir, DbError);
@@ -1303,7 +1287,7 @@ bool scanProject(const std::string& CompileDbDir, const std::string& Root,
       PlannedTu Item;
       Item.Source = Source;
       Item.File = relativePath(Root, Source);
-      if (inTestDirectory(Item.File) || inTestDirectory(Source))
+      if (!Policy.acceptsTranslationUnit(Item.File))
         continue;
       Item.Missing = true;
       Item.Fingerprint = "missing";
@@ -1317,7 +1301,7 @@ bool scanProject(const std::string& CompileDbDir, const std::string& Root,
       Item.Source = Source;
       Item.Command.Filename = absoluteCompileFile(Command, Source, Root);
       Item.File = relativePath(Root, Item.Command.Filename);
-      if (inTestDirectory(Item.File) || inTestDirectory(Source))
+      if (!Policy.acceptsTranslationUnit(Item.File))
         continue;
       Item.Config = configKey(Command);
       Item.Fingerprint = commandFingerprint(Item.Command);
@@ -1325,7 +1309,7 @@ bool scanProject(const std::string& CompileDbDir, const std::string& Root,
     }
   }
   if (Planned.empty()) {
-    Error = "compilation database has no source files outside test directories";
+    Error = "compilation database has no source files inside the include/exclude policy";
     return false;
   }
 
@@ -1343,6 +1327,8 @@ bool scanProject(const std::string& CompileDbDir, const std::string& Root,
         ExistingMeta.SchemaVersion == kSchemaVersion && Store.hasAutoIncrementUnits())
       Incremental = true;
   }
+  const bool PolicyChanged = Incremental && (ExistingMeta.PathIncludes != Policy.userIncludes() ||
+                                             ExistingMeta.PathExcludes != Policy.userExcludes());
   if (!Incremental) {
     if (!Store.resetSchema(Error))
       return false;
@@ -1408,6 +1394,9 @@ bool scanProject(const std::string& CompileDbDir, const std::string& Root,
     return Hash;
   };
   auto fileChanged = [&](const std::string& Rel) {
+    // Include closure stays in hashing; exclude still drops the path.
+    if (!Policy.acceptsHash(Rel))
+      return false;
     auto Existing = ExistingFiles.find(Rel);
     std::pair<int64_t, uint64_t> Stamp;
     if (Existing != ExistingFiles.end() && currentStamp(Rel, Stamp)) {
@@ -1427,7 +1416,7 @@ bool scanProject(const std::string& CompileDbDir, const std::string& Root,
     const PlannedTu& Item = Planned[I];
     const std::string Key = unitKey(Item.File, Item.Config, Item.Fingerprint);
     LiveKeys.insert(Key);
-    if (!Incremental) {
+    if (!Incremental || PolicyChanged) {
       Dirty.push_back(I);
       continue;
     }
@@ -1489,6 +1478,11 @@ bool scanProject(const std::string& CompileDbDir, const std::string& Root,
       if (!Store.writeFileStats(Merged, Error))
         return false;
     }
+    Snap.PathIncludes = Policy.userIncludes();
+    Snap.PathExcludes = Policy.userExcludes();
+    Snap.HasPathPolicy = true;
+    if (!ExistingMeta.HasPathPolicy && !Store.writePathPolicy(Snap, Error))
+      return false;
     llvm::errs() << "reindexed " << Dirty.size() << " of " << Planned.size()
                  << " translation units\n";
     return true;
@@ -1584,6 +1578,9 @@ bool scanProject(const std::string& CompileDbDir, const std::string& Root,
   Snap = Snapshot{};
   Snap.Root = Root;
   Snap.CompileDb = CompileDbDir;
+  Snap.PathIncludes = Policy.userIncludes();
+  Snap.PathExcludes = Policy.userExcludes();
+  Snap.HasPathPolicy = true;
   if (!mergeFacts(Facts, Root, Snap, Error)) {
     Store.rollback();
     return false;

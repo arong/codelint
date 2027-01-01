@@ -1,5 +1,7 @@
 #include "Store.h"
 
+#include "PathPolicy.h"
+
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/Path.h"
@@ -483,6 +485,23 @@ bool IndexStore::readMeta(Snapshot& Snap, std::string& Error) const {
       Snap.TranslationUnits = static_cast<unsigned>(std::stoul(Value));
     else if (Key == "translation_units_failed")
       Snap.TranslationUnitsFailed = static_cast<unsigned>(std::stoul(Value));
+    else if (Key == "path_includes") {
+      if (!decodePathList(Value, Snap.PathIncludes)) {
+        sqlite3_finalize(Stmt);
+        Error = "snapshot path_includes metadata is invalid";
+        return false;
+      }
+      Snap.HasPathPolicy = true;
+    } else if (Key == "path_excludes") {
+      if (!decodePathList(Value, Snap.PathExcludes)) {
+        sqlite3_finalize(Stmt);
+        Error = "snapshot path_excludes metadata is invalid";
+        return false;
+      }
+      Snap.HasPathPolicy = true;
+    } else if (Key == "path_policy") {
+      Snap.HasPathPolicy = true;
+    }
   }
   sqlite3_finalize(Stmt);
   if (Snap.Format != kSnapshotFormat) {
@@ -1081,10 +1100,35 @@ bool IndexStore::writeMeta(const Snapshot& Snap, std::string& Error) {
             put("compile_db", Snap.CompileDb) && put("repo", Snap.Repo) &&
             put("branch", Snap.Branch) && put("tag", Snap.Tag) && put("commit", Snap.Commit) &&
             put("translation_units", std::to_string(Snap.TranslationUnits)) &&
-            put("translation_units_failed", std::to_string(Snap.TranslationUnitsFailed));
+            put("translation_units_failed", std::to_string(Snap.TranslationUnitsFailed)) &&
+            put("path_policy", "1") && put("path_includes", encodePathList(Snap.PathIncludes)) &&
+            put("path_excludes", encodePathList(Snap.PathExcludes));
   sqlite3_finalize(Stmt);
   if (!Ok)
     Error = "cannot write metadata";
+  return Ok;
+}
+
+bool IndexStore::writePathPolicy(const Snapshot& Snap, std::string& Error) {
+  sqlite3_stmt* Stmt = nullptr;
+  if (sqlite3_prepare_v2(Db, "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)", -1, &Stmt,
+                         nullptr) != SQLITE_OK) {
+    Error = "cannot write path policy";
+    return false;
+  }
+  auto put = [&](const char* Key, const std::string& Value) {
+    sqlite3_reset(Stmt);
+    sqlite3_clear_bindings(Stmt);
+    bindText(Stmt, 1, Key);
+    bindText(Stmt, 2, Value);
+    return sqlite3_step(Stmt) == SQLITE_DONE;
+  };
+  const bool Ok = put("path_policy", "1") &&
+                  put("path_includes", encodePathList(Snap.PathIncludes)) &&
+                  put("path_excludes", encodePathList(Snap.PathExcludes));
+  sqlite3_finalize(Stmt);
+  if (!Ok)
+    Error = "cannot write path policy";
   return Ok;
 }
 

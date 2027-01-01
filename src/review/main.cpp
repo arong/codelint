@@ -1,7 +1,9 @@
+#include "PathPolicy.h"
 #include "Query.h"
 #include "QueryEngine.h"
 #include "Scanner.h"
 #include "Snapshot.h"
+#include "Store.h"
 
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
@@ -17,6 +19,7 @@ void usage() {
   llvm::errs()
       << "cpp-review-context: C/C++ context for AI code review\n\n"
       << "  cpp-review-context scan -p <build-dir> --snapshot <file> [--root <dir>]\n"
+         "      [--include <glob>] [--exclude <glob>]\n"
       << "  cpp-review-context lookup --snapshot <file> --file <path> [--lines A:B] "
          "[--include-source]\n"
       << "  cpp-review-context lookup --snapshot <file> --symbol <name>\n"
@@ -65,9 +68,13 @@ int main(int argc, char** argv) {
   std::string Config;
   std::string Target;
   bool IncludeSource = false;
+  bool IncludeSet = false;
+  bool ExcludeSet = false;
   unsigned Limit = 8;
   unsigned MaxBytes = 12000;
   std::string Positional;
+  std::vector<std::string> Includes;
+  std::vector<std::string> Excludes;
 
   for (int I = 2; I < argc; ++I) {
     std::string Arg = argv[I];
@@ -114,6 +121,18 @@ int main(int argc, char** argv) {
       MaxBytes = static_cast<unsigned>(std::stoul(Value));
     } else if (Arg == "--include-source") {
       IncludeSource = true;
+    } else if (Arg == "--include") {
+      std::string Value;
+      if (!takeValue(I, argc, argv, Value, Error))
+        return fail(Error);
+      Includes.push_back(Value);
+      IncludeSet = true;
+    } else if (Arg == "--exclude") {
+      std::string Value;
+      if (!takeValue(I, argc, argv, Value, Error))
+        return fail(Error);
+      Excludes.push_back(Value);
+      ExcludeSet = true;
     } else if (!Arg.empty() && Arg[0] == '-') {
       return fail("unknown option " + Arg);
     } else if (Positional.empty()) {
@@ -138,9 +157,22 @@ int main(int argc, char** argv) {
     }
     llvm::SmallString<256> AbsRoot(Root);
     llvm::sys::fs::make_absolute(AbsRoot);
+    if (!IncludeSet && !ExcludeSet && llvm::sys::fs::exists(SnapshotPath)) {
+      codelint::review::IndexStore Store;
+      codelint::review::Snapshot Existing;
+      std::string MetaError;
+      if (Store.openRead(SnapshotPath, MetaError) && Store.readMeta(Existing, MetaError) &&
+          Existing.HasPathPolicy) {
+        Includes = Existing.PathIncludes;
+        Excludes = Existing.PathExcludes;
+      }
+    }
+    const codelint::review::PathPolicy Policy = codelint::review::PathPolicy::create(
+        std::string(AbsRoot), SnapshotPath, Includes, Excludes);
     codelint::review::Snapshot Snap;
     std::string Error;
-    if (!codelint::review::scanProject(CompileDb, std::string(AbsRoot), SnapshotPath, Snap, Error))
+    if (!codelint::review::scanProject(CompileDb, std::string(AbsRoot), SnapshotPath, Policy, Snap,
+                                       Error))
       return fail(Error);
     llvm::json::Array Gaps;
     for (const auto& Gap : Snap.Gaps)
