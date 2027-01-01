@@ -161,6 +161,7 @@ if(CODELINT_BUILD_REVIEW_CONTEXT)
         src/review/Store.cpp
         src/review/Urn.cpp
         src/review/Query.cpp
+        src/review/QueryEngine.cpp
     )
     target_include_directories(cpp-review-context PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/review

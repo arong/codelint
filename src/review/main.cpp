@@ -1,7 +1,7 @@
 #include "Query.h"
+#include "QueryEngine.h"
 #include "Scanner.h"
 #include "Snapshot.h"
-#include "Store.h"
 
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
@@ -39,16 +39,6 @@ bool takeValue(int& I, int Argc, char** Argv, std::string& Out, std::string& Err
 int fail(const std::string& Message) {
   llvm::errs() << "error: " << Message << "\n";
   return 1;
-}
-
-bool load(const std::string& Path, codelint::review::IndexStore& Store,
-          codelint::review::Snapshot& Snap) {
-  std::string Error;
-  if (!Store.openRead(Path, Error) || !Store.readMeta(Snap, Error)) {
-    llvm::errs() << "error: " << Error << "\n";
-    return false;
-  }
-  return true;
 }
 
 void printJson(const llvm::json::Value& Value) {
@@ -169,12 +159,12 @@ int main(int argc, char** argv) {
     return 0;
   }
 
-  codelint::review::IndexStore Store;
-  codelint::review::Snapshot Snap;
-  if (!load(SnapshotPath, Store, Snap))
-    return 1;
-  Store.loadGaps(Snap.Gaps);
-  codelint::review::QueryCache Cache(Store, Snap);
+  codelint::review::QueryEngine Engine;
+  {
+    std::string Error;
+    if (!Engine.open(SnapshotPath, Error))
+      return fail(Error);
+  }
 
   if (Command == "lookup") {
     if (Batch == "-") {
@@ -210,8 +200,7 @@ int main(int argc, char** argv) {
           }
         }
         std::string Error;
-        llvm::json::Object Result =
-            codelint::review::queryContext(Store, Snap, Cache, Req, Budget, Error);
+        llvm::json::Object Result = Engine.queryContext(Req, Budget, Error);
         if (!Error.empty())
           return fail(Error);
         printJson(std::move(Result));
@@ -233,8 +222,7 @@ int main(int argc, char** argv) {
       Req.EndLine = static_cast<unsigned>(std::stoul(Lines.substr(Colon + 1)));
     }
     std::string Error;
-    llvm::json::Object Result =
-        codelint::review::queryContext(Store, Snap, Cache, Req, Budget, Error);
+    llvm::json::Object Result = Engine.queryContext(Req, Budget, Error);
     if (!Error.empty())
       return fail(Error);
     printJson(std::move(Result));
@@ -245,8 +233,8 @@ int main(int argc, char** argv) {
     if (Positional.empty())
       return fail(Command + " requires a symbol id");
     std::string Error;
-    llvm::json::Object Result = codelint::review::symbolView(
-        Store, Snap, Cache, Positional, Command, Budget, Config, Target, Error);
+    llvm::json::Object Result =
+        Engine.symbolView(Positional, Command, Budget, Config, Target, Error);
     if (!Error.empty())
       return fail(Error);
     printJson(std::move(Result));
@@ -255,8 +243,7 @@ int main(int argc, char** argv) {
 
   if (Command == "diff") {
     std::string Error;
-    llvm::json::Object Result =
-        codelint::review::diffContext(Store, Snap, Cache, Base, Budget, Error);
+    llvm::json::Object Result = Engine.diffContext(Base, Budget, Error);
     if (!Error.empty())
       return fail(Error);
     printJson(std::move(Result));
