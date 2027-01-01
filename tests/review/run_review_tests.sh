@@ -1406,6 +1406,109 @@ assert rows[0]["targets"] == rows[1]["targets"], rows
 print("concurrent query assertions passed")
 PY
 
+note "serve answers --server queries with the same JSON as the local CLI"
+SERVE="$WORKDIR/serve"
+mkdir -p "$SERVE/include" "$SERVE/src"
+cat > "$SERVE/include/vehicle.h" << 'EOF'
+#pragma once
+int get_speed(void);
+EOF
+cat > "$SERVE/src/vehicle.c" << 'EOF'
+#include "vehicle.h"
+int get_speed(void) { return -1; }
+EOF
+cat > "$SERVE/src/controller.c" << 'EOF'
+#include "vehicle.h"
+int update(void) {
+  if (get_speed() < 0) {
+    return 1;
+  }
+  return 0;
+}
+EOF
+write_db "$SERVE" "$CC" "-std=c11" src/vehicle.c src/controller.c
+"$TOOL" scan -p "$SERVE/build" --snapshot "$SERVE/build/review.db" --root "$SERVE" > /dev/null
+"$TOOL" serve -p "$SERVE/build" --snapshot "$SERVE/build/review.db" --root "$SERVE" \
+  > "$SERVE/serve.out" 2> "$SERVE/serve.err" &
+SERVE_PID=$!
+cleanup_serve() {
+  if kill -0 "$SERVE_PID" 2>/dev/null; then
+    kill "$SERVE_PID" 2>/dev/null || true
+    wait "$SERVE_PID" 2>/dev/null || true
+  fi
+}
+trap 'cleanup_serve; rm -rf "$WORKDIR"' EXIT
+python3 - "$SERVE" "$TOOL" << 'PY'
+import json, os, subprocess, sys, time
+proj, tool = sys.argv[1], sys.argv[2]
+sock = proj + "/build/review.sock"
+snap = proj + "/build/review.db"
+deadline = time.time() + 30
+while time.time() < deadline and not os.path.exists(sock):
+    time.sleep(0.05)
+assert os.path.exists(sock), open(proj + "/serve.err").read()
+
+def run(*args):
+    return json.loads(subprocess.check_output([tool, *args], text=True))
+
+local_lookup = run("lookup", "--snapshot", snap, "--file", "src/controller.c", "--lines", "2:5", "--limit", "20")
+remote_lookup = run("lookup", "--server", sock, "--file", "src/controller.c", "--lines", "2:5", "--limit", "20")
+assert remote_lookup == local_lookup, (remote_lookup, local_lookup)
+
+local_inspect = run("inspect", "get_speed", "--snapshot", snap)
+remote_inspect = run("inspect", "get_speed", "--server", sock)
+assert remote_inspect == local_inspect, (remote_inspect, local_inspect)
+
+local_callers = run("callers", "get_speed", "--snapshot", snap, "--limit", "20")
+remote_callers = run("callers", "get_speed", "--server", sock, "--limit", "20")
+assert remote_callers == local_callers, (remote_callers, local_callers)
+assert any(item["file"] == "src/controller.c" for item in remote_callers["callers"]), remote_callers
+print("serve vs local query assertions passed")
+PY
+
+note "server refresh sees a source edit without a manual scan"
+python3 - "$SERVE" << 'PY'
+import sys
+path = sys.argv[1] + "/src/vehicle.c"
+text = open(path).read().replace("return -1;", "return 7;")
+open(path, "w").write(text)
+print("rewrote vehicle.c")
+PY
+python3 - "$SERVE" "$TOOL" << 'PY'
+import json, subprocess, sys
+proj, tool = sys.argv[1], sys.argv[2]
+sock = proj + "/build/review.sock"
+inspected = json.loads(subprocess.check_output(
+    [tool, "inspect", "get_speed", "--server", sock], text=True))
+assert "return 7;" in inspected.get("source", ""), inspected
+print("server refresh assertions passed")
+PY
+
+note "two --server clients can query at once"
+python3 - "$SERVE" "$TOOL" << 'PY'
+import json, subprocess, sys
+proj, tool = sys.argv[1], sys.argv[2]
+sock = proj + "/build/review.sock"
+cmd = [tool, "lookup", "--server", sock, "--file", "src/controller.c", "--lines", "2:5", "--limit", "20"]
+procs = [subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
+rows = []
+for proc in procs:
+    out, err = proc.communicate(timeout=30)
+    assert proc.returncode == 0, err
+    rows.append(json.loads(out))
+assert rows[0]["targets"] == rows[1]["targets"], rows
+print("concurrent server query assertions passed")
+PY
+
+cleanup_serve
+python3 - "$SERVE" << 'PY'
+import os, sys
+sock = sys.argv[1] + "/build/review.sock"
+assert not os.path.exists(sock), sock
+print("socket cleanup assertions passed")
+PY
+trap 'rm -rf "$WORKDIR"' EXIT
+
 if [[ "$fail" -ne 0 ]]; then
   echo "review tests failed" >&2
   exit 1
