@@ -1280,6 +1280,116 @@ assert "main" not in names, names
 print("test directory skip assertions passed")
 PY
 
+note "scan include/exclude limits translation units and persists policy"
+POLICY="$WORKDIR/policy"
+mkdir -p "$POLICY/include" "$POLICY/src" "$POLICY/src/generated" "$POLICY/tests"
+cat > "$POLICY/include/shared.h" << 'EOF'
+#pragma once
+int shared_value(void);
+EOF
+cat > "$POLICY/src/keep.c" << 'EOF'
+#include "shared.h"
+int keep(void) { return shared_value(); }
+EOF
+cat > "$POLICY/src/drop.c" << 'EOF'
+int drop(void) { return 2; }
+EOF
+cat > "$POLICY/src/generated/gen.c" << 'EOF'
+int generated_value(void) { return 3; }
+EOF
+cat > "$POLICY/src/shared.c" << 'EOF'
+#include "shared.h"
+int shared_value(void) { return 7; }
+EOF
+cat > "$POLICY/tests/keep_test.c" << 'EOF'
+int keep(void);
+int main(void) { return keep() == 7 ? 0 : 1; }
+EOF
+write_db "$POLICY" "$CC" "-std=c11" src/keep.c src/drop.c src/generated/gen.c src/shared.c tests/keep_test.c
+"$TOOL" scan -p "$POLICY/build" --snapshot "$POLICY/build/review.db" --root "$POLICY" \
+  --include 'src/**' --exclude 'src/generated/**' > "$POLICY/scan1.json" 2> "$POLICY/scan1.err"
+python3 - "$POLICY" << 'PY'
+import json, sqlite3, sys
+proj = sys.argv[1]
+scan = json.load(open(proj + "/scan1.json"))
+assert scan["translation_units"] == 3, scan
+con = sqlite3.connect(proj + "/build/review.db")
+files = {row[0] for row in con.execute("select file from compile_units")}
+assert files == {"src/keep.c", "src/drop.c", "src/shared.c"}, files
+names = {row[0] for row in con.execute("select name from symbols")}
+assert "keep" in names and "drop" in names and "shared_value" in names, names
+assert "generated_value" not in names and "main" not in names, names
+hashed = {row[0] for row in con.execute("select path from files")}
+assert "include/shared.h" in hashed, hashed
+meta = dict(con.execute("select key, value from meta"))
+assert json.loads(meta["path_includes"]) == ["src/**"], meta
+assert json.loads(meta["path_excludes"]) == ["src/generated/**"], meta
+print("include/exclude scan assertions passed")
+PY
+
+note "incremental scan reuses stored include/exclude"
+"$TOOL" scan -p "$POLICY/build" --snapshot "$POLICY/build/review.db" --root "$POLICY" \
+  > "$POLICY/scan2.json" 2> "$POLICY/scan2.err"
+grep -q "reindexed 0 of 3" "$POLICY/scan2.err"
+python3 - "$POLICY" << 'PY'
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1] + "/build/review.db")
+files = {row[0] for row in con.execute("select file from compile_units")}
+assert files == {"src/keep.c", "src/drop.c", "src/shared.c"}, files
+print("stored policy reuse assertions passed")
+PY
+
+note "header outside include still dirties included translation units"
+printf '\n// header change\n' >> "$POLICY/include/shared.h"
+"$TOOL" scan -p "$POLICY/build" --snapshot "$POLICY/build/review.db" --root "$POLICY" \
+  > "$POLICY/scan3.json" 2> "$POLICY/scan3.err"
+grep -q "reindexed 2 of 3" "$POLICY/scan3.err"
+
+note "explicit include/exclude override recomputes affected translation units"
+"$TOOL" scan -p "$POLICY/build" --snapshot "$POLICY/build/review.db" --root "$POLICY" \
+  --include 'src/keep.c' --include 'src/shared.c' > "$POLICY/scan4.json" 2> "$POLICY/scan4.err"
+python3 - "$POLICY" << 'PY'
+import json, sqlite3, sys
+proj = sys.argv[1]
+scan = json.load(open(proj + "/scan4.json"))
+assert scan["translation_units"] == 2, scan
+con = sqlite3.connect(proj + "/build/review.db")
+files = {row[0] for row in con.execute("select file from compile_units")}
+assert files == {"src/keep.c", "src/shared.c"}, files
+names = {row[0] for row in con.execute("select name from symbols")}
+assert "drop" not in names, names
+meta = dict(con.execute("select key, value from meta"))
+assert json.loads(meta["path_includes"]) == ["src/keep.c", "src/shared.c"], meta
+assert json.loads(meta["path_excludes"]) == [], meta
+print("policy override assertions passed")
+PY
+
+note "old snapshot without path policy uses default excludes"
+python3 - "$POLICY" << 'PY'
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1] + "/build/review.db")
+con.execute("delete from meta where key in ('path_policy', 'path_includes', 'path_excludes')")
+con.commit()
+print("stripped path policy metadata")
+PY
+"$TOOL" scan -p "$POLICY/build" --snapshot "$POLICY/build/review.db" --root "$POLICY" \
+  > "$POLICY/scan5.json" 2> "$POLICY/scan5.err"
+python3 - "$POLICY" << 'PY'
+import json, sqlite3, sys
+proj = sys.argv[1]
+scan = json.load(open(proj + "/scan5.json"))
+assert scan["translation_units"] == 4, scan
+con = sqlite3.connect(proj + "/build/review.db")
+files = {row[0] for row in con.execute("select file from compile_units")}
+assert files == {"src/keep.c", "src/drop.c", "src/generated/gen.c", "src/shared.c"}, files
+assert "tests/keep_test.c" not in files, files
+meta = dict(con.execute("select key, value from meta"))
+assert meta.get("path_policy") == "1", meta
+assert json.loads(meta["path_includes"]) == [], meta
+assert json.loads(meta["path_excludes"]) == [], meta
+print("legacy snapshot default policy assertions passed")
+PY
+
 note "concurrent read-only queries"
 python3 - "$INC" "$TOOL" << 'PY'
 import json, subprocess, sys

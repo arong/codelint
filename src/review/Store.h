@@ -66,6 +66,7 @@ public:
   bool resetSchema(std::string& Error);
   bool prepareSchema(std::string& Error);
   bool writeMeta(const Snapshot& Snap, std::string& Error);
+  bool writePathPolicy(const Snapshot& Snap, std::string& Error);
   bool upsertFile(const FileRecord& File, std::string& Error);
   bool replaceFiles(const std::vector<FileRecord>& Files, std::string& Error);
   bool replaceTu(const TuFact& Fact, std::string& Error);

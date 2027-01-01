@@ -1,5 +1,7 @@
 #include "Query.h"
 
+#include "PathPolicy.h"
+
 #include <cstdio>
 
 #include "llvm/Support/FileSystem.h"
@@ -378,6 +380,10 @@ void QueryCache::noteHash(const FileRecord& File, const std::string& Current) {
 void QueryCache::watch(const std::string& RelPath) {
   if (!Store || !Snap || RelPath.empty() || Hashes.count(RelPath))
     return;
+  // Hash fallback uses exclude only: include limits TUs, not their headers.
+  PathPolicy Policy = PathPolicy::create(Snap->Root, {}, Snap->PathIncludes, Snap->PathExcludes);
+  if (!Policy.acceptsHash(RelPath) && !Policy.acceptsWatch(RelPath))
+    return;
   FileRecord File;
   if (!Store->findFile(RelPath, File)) {
     File.Path = RelPath;
@@ -391,9 +397,12 @@ void QueryCache::refreshChangedFiles() {
   if (!Store || !Snap)
     return;
   std::vector<std::string> Pending = Changed;
+  PathPolicy Policy = PathPolicy::create(Snap->Root, {}, Snap->PathIncludes, Snap->PathExcludes);
   for (const std::string& Path : Pending) {
     FileRecord File;
     if (!Store->findFile(Path, File))
+      continue;
+    if (!Policy.acceptsHash(Path) && !Policy.acceptsWatch(Path))
       continue;
     noteHash(File, sha256File(absolutePath(Snap->Root, Path)));
   }
