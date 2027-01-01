@@ -2,7 +2,7 @@
 
 Repository index: [readme.md](../readme.md).
 
-`cpp-review-context` gives an AI code reviewer C/C++ context that a diff or a single file does not contain: signatures, definitions, and the call sites in other files. It does not call a model and it does not replace clangd. The existing reviewer still walks the repository; this tool answers "what else does this code touch?" Cursor agents can call the same commands through the [MCP server](cpp-review-mcp.md).
+`cpp-review-context` gives an AI code reviewer C/C++ context that a diff or a single file does not contain: signatures, definitions, and the call sites in other files. It does not call a model and it does not replace clangd. The existing reviewer still walks the repository; this tool answers "what else does this code touch?" Cursor agents can call the same commands through the [MCP server](cpp-review-mcp.md). MCP still invokes this CLI this round.
 
 Full-repository review is the main path. Incremental review uses the same snapshot and only changes the starting lines.
 
@@ -22,6 +22,12 @@ The trunk pre-release also publishes `cpp-review-context-Ubuntu22.04-LLVM15.tar.
 ```bash
 # Index the current sources. Git is not required.
 cpp-review-context scan -p build --snapshot build/review.db
+cpp-review-context scan -p build --snapshot build/review.db --root . \
+  --include 'src/**' --exclude 'src/generated/**'
+
+# Keep a watcher-backed server on the same snapshot.
+cpp-review-context serve -p build --snapshot build/review.db --root . \
+  --include 'src/**' --exclude 'src/generated/**'
 
 # Context for a file slice the reviewer is already reading.
 cpp-review-context lookup --snapshot build/review.db --file src/controller.cpp --lines 80:160
@@ -36,12 +42,17 @@ cpp-review-context callers 'fmt::*vformat*' --snapshot build/review.db --limit 5
 cpp-review-context callees 'Vehicle::getSpeed()' --snapshot build/review.db
 cpp-review-context usages 'urn:codelint:cxx:Vehicle::getSpeed()' --snapshot build/review.db
 
+# The same queries can go through a running server. --snapshot is optional here.
+cpp-review-context lookup --server build/review.sock --symbol queryContext
+cpp-review-context inspect 'getSpeed(int)' --server build/review.sock
+cpp-review-context callers queryContext --server build/review.sock
+
 # Changed lines, plus callers outside the diff.
 cpp-review-context diff --snapshot build/review.db
 cpp-review-context diff --snapshot build/review.db --base origin/main
 ```
 
-`scan` writes a SQLite snapshot and prints counts and gaps. Lookup commands read that snapshot and do not rerun Clang. `lookup` starts from a file slice or a symbol and returns those symbols plus their direct callers and callees. Function bodies stay out of the result unless `--include-source` is set. `inspect` takes one symbol and returns that symbol with its definition source; it does not walk callers or callees. `callers`, `callees`, and `usages` use the same single-symbol path and add the matching relations.
+`scan` writes a SQLite snapshot and prints counts and gaps. Lookup commands without `--server` open that snapshot directly and do not rerun Clang. `serve` keeps a process on a Unix socket, by default `<snapshot>.sock` such as `build/review.sock`. Query commands with `--server` send the same JSON request shape and print the same result fields. Local queries without `--server` still work while a server is running. `lookup` starts from a file slice or a symbol and returns those symbols plus their direct callers and callees. Function bodies stay out of the result unless `--include-source` is set. `inspect` takes one symbol and returns that symbol with its definition source; it does not walk callers or callees. `callers`, `callees`, and `usages` use the same single-symbol path and add the matching relations.
 
 Stored ids and result fields `id` and `symbol_id` stay full URNs such as `urn:codelint:cxx:Vehicle::getSpeed()`. Lookup input may omit `urn:codelint:` and `c:` / `cxx:`. `Vehicle::getSpeed()`, `getSpeed`, `getSpeed(int)`, and `fmt::*vformat*` all resolve against the same index. When the language prefix is omitted, both C and C++ are searched. File-local symbols and macros still need a distinguishing part, such as `src/local.c:hidden`, `src/local.c:hidden()`, or `macro:include/fmt/base.h:FMT_BEGIN_NAMESPACE`. `--config` and `--target` narrow the match.
 
@@ -51,7 +62,7 @@ Lookup results list the CMake targets that contain the symbol. Snapshot format 3
 
 ## Compile commands
 
-`scan` reads the compilation database as generated. Each command is indexed on its own, including a second command for the same source file. Sources under a `test` or `tests` directory are skipped. The configuration fingerprint drops the source file, `-o`, and dependency-file arguments. Macros, language mode, include order, compiler target, sysroot, and the compile directory stay in the fingerprint, so a relative `-I../include` keeps its meaning. The `-o` path is stored on the compile unit. When that path contains `CMakeFiles/<target>.dir/`, `<target>` is stored as the CMake target, so the same flags compiled into two binaries stay distinguishable. Pass `--target` to `lookup`, `inspect`, `callers`, `callees`, or `usages` to keep one target.
+`scan` reads the compilation database as generated. Each command is indexed on its own, including a second command for the same source file. Sources under a `test` or `tests` directory are skipped by the default exclude. The configuration fingerprint drops the source file, `-o`, and dependency-file arguments. Macros, language mode, include order, compiler target, sysroot, and the compile directory stay in the fingerprint, so a relative `-I../include` keeps its meaning. The `-o` path is stored on the compile unit. When that path contains `CMakeFiles/<target>.dir/`, `<target>` is stored as the CMake target, so the same flags compiled into two binaries stay distinguishable. Pass `--target` to `lookup`, `inspect`, `callers`, `callees`, or `usages` to keep one target.
 
 If a command does not already pass `-resource-dir`, `scan` adds the resource directory of the linked Clang. An explicit `-resource-dir` is left unchanged. A parse failure is recorded in `gaps` with the first diagnostic, including a missing header.
 
@@ -95,9 +106,21 @@ A line-range lookup returns the symbols overlapping those lines, then direct cal
 
 `--include-source` adds the definition text. `--limit` and `--max-bytes` cap how much comes back. `truncated` means more callers, callees, or candidates exist than were shown. A batch lookup opens the snapshot once and reuses file fingerprints and source lines. `--limit` defaults to 8; raise it when counting every caller. Lookup freshness hashes only the files involved in that result. Several lookup processes can read the same WAL database at once.
 
+## Include and exclude
+
+`scan` and `serve` accept repeatable `--include` and `--exclude` globs. Globs use `*`, `**`, and `?` against paths relative to the project root. When `--include` is present, a translation-unit source must match at least one include. Any `--exclude` hit then drops the path. With no `--include`, every path is accepted and then reduced by exclude.
+
+Default excludes cover `.git/**`, the snapshot and its `-wal` / `-shm` / `-journal` files, the server socket, `**/test/**`, and `**/tests/**`. `--include` limits indexed translation-unit sources. Headers in those units still enter hashing and dirty checks, so a change under `include/` still reindexes the units that include it. `compile_commands.json` is always watched. The effective include and exclude lists are stored in snapshot `meta`. A later incremental `scan` or `serve` without those flags reuses the stored lists. Passing the flags again overrides them. An older snapshot without these fields uses the default rules.
+
+## Review server
+
+`serve` needs `-p` and `--snapshot`. `--root` is optional. On start it scans when the snapshot is missing or a cheap check fails. It then watches the project root and `compile_commands.json`. Before answering a query it rescans when files are dirty, the compile database changed, or the watcher overflowed, then reopens the snapshot. A timestamp-preserving rewrite still reindexes because content hashes decide whether a file changed. Several clients can query at once. The server is the snapshot writer and takes `review.db.scan.lock`. The socket file is removed when the server exits.
+
+Queries without `--server` still open `review.db` themselves. After a local `scan`, a later local lookup reports `stale` for files that changed. A `--server` query refreshes the index first, so callers and source text match the current tree.
+
 ## Checking retrieval on libevent
 
-The offline tests in `tests/review/run_review_tests.sh` cover CMake-style commands, builtin headers, multiple configurations, same-named definitions, and a line inside a function body.
+The offline tests in `tests/review/run_review_tests.sh` cover CMake-style commands, builtin headers, multiple configurations, same-named definitions, a line inside a function body, local queries, `--server` queries, include/exclude, file edits, and timestamp-preserving rewrites.
 
 An optional replay uses an existing libevent checkout. It does not download the project, and regular CI does not run it:
 
@@ -116,6 +139,6 @@ On one macOS ARM64 build with LLVM 21, static libraries, and OpenSSL off, the or
 - Analysis uses the compile commands you pass with `-p`. A header included with different macros is indexed once per distinct command set. The same source compiled into two CMake targets keeps a reference row for each target.
 - `diff` resolves the current tree. Deleted lines stay in the old-side diff and are marked unresolved.
 - A virtual or otherwise dynamic call is reported as `dynamic_call`. No recorded caller does not prove that nothing calls the function.
-- If a source file changed after `scan`, lookup sets `stale` and omits snippets and source text from the changed file. It does not mix the new file text into the old index. Rescan before trusting references.
+- If a source file changed after a local `scan`, lookup without `--server` sets `stale` and omits snippets and source text from the changed file. It does not mix the new file text into the old index. Rescan, or query a running server, before trusting references.
 - A translation unit that fails to parse is listed in `gaps`. Those gaps mean the index is incomplete.
 - The tool does not schedule review tasks, rank risk, or check AUTOSAR rules.

@@ -152,6 +152,16 @@ PathPolicy PathPolicy::create(const std::string& Root, const std::string& Snapsh
   // inTestDirectory also skipped a path whose last component is test or tests.
   addUnique(Policy.Excludes, "**/test");
   addUnique(Policy.Excludes, "**/tests");
+  // Directory events for an excluded tree, such as src/generated after a
+  // src/generated/** exclude, must stay out of watch and hash dirty checks.
+  std::vector<std::string> DirectoryExcludes;
+  for (const std::string& Glob : Policy.Excludes) {
+    llvm::StringRef Text(Glob);
+    if (endsWith(Text, "/**"))
+      DirectoryExcludes.push_back(std::string(Text.drop_back(3)));
+  }
+  for (const std::string& Dir : DirectoryExcludes)
+    addUnique(Policy.Excludes, Dir);
 
   auto addExact = [&](const std::string& Path) {
     if (Path.empty())

@@ -1432,7 +1432,7 @@ assert rows[0]["targets"] == rows[1]["targets"], rows
 print("concurrent query assertions passed")
 PY
 
-note "serve answers --server queries with the same JSON as the local CLI"
+note "local lookup and callers still work without --server"
 SERVE="$WORKDIR/serve"
 mkdir -p "$SERVE/include" "$SERVE/src"
 cat > "$SERVE/include/vehicle.h" << 'EOF'
@@ -1452,10 +1452,32 @@ int update(void) {
   return 0;
 }
 EOF
-write_db "$SERVE" "$CC" "-std=c11" src/vehicle.c src/controller.c
+cat > "$SERVE/src/logger.c" << 'EOF'
+#include "vehicle.h"
+int log_speed(void) { return 0; }
+EOF
+write_db "$SERVE" "$CC" "-std=c11" src/vehicle.c src/controller.c src/logger.c
 "$TOOL" scan -p "$SERVE/build" --snapshot "$SERVE/build/review.db" --root "$SERVE" > /dev/null
+python3 - "$SERVE" "$TOOL" << 'PY'
+import json, subprocess, sys
+proj, tool = sys.argv[1], sys.argv[2]
+snap = proj + "/build/review.db"
+
+def run(*args):
+    return json.loads(subprocess.check_output([tool, *args], text=True))
+
+lookup = run("lookup", "--snapshot", snap, "--file", "src/controller.c", "--lines", "2:5", "--limit", "20")
+assert lookup.get("stale") is False, lookup
+assert any(item["qualified_name"] == "update" for item in lookup["targets"]), lookup
+callers = run("callers", "get_speed", "--snapshot", snap, "--limit", "20")
+assert any(item["file"] == "src/controller.c" for item in callers["callers"]), callers
+assert all(item["file"] != "src/logger.c" for item in callers["callers"]), callers
+print("local lookup/callers without --server assertions passed")
+PY
+
+note "serve answers --server queries with the same JSON as the local CLI"
 "$TOOL" serve -p "$SERVE/build" --snapshot "$SERVE/build/review.db" --root "$SERVE" \
-  > "$SERVE/serve.out" 2> "$SERVE/serve.err" &
+  > "$WORKDIR/serve.out" 2> "$WORKDIR/serve.err" &
 SERVE_PID=$!
 cleanup_serve() {
   if kill -0 "$SERVE_PID" 2>/dev/null; then
@@ -1472,7 +1494,7 @@ snap = proj + "/build/review.db"
 deadline = time.time() + 30
 while time.time() < deadline and not os.path.exists(sock):
     time.sleep(0.05)
-assert os.path.exists(sock), open(proj + "/serve.err").read()
+assert os.path.exists(sock), open(os.path.dirname(proj) + "/serve.err").read()
 
 def run(*args):
     return json.loads(subprocess.check_output([tool, *args], text=True))
@@ -1501,13 +1523,112 @@ open(path, "w").write(text)
 print("rewrote vehicle.c")
 PY
 python3 - "$SERVE" "$TOOL" << 'PY'
-import json, subprocess, sys
+import json, subprocess, sys, time
 proj, tool = sys.argv[1], sys.argv[2]
 sock = proj + "/build/review.sock"
-inspected = json.loads(subprocess.check_output(
-    [tool, "inspect", "get_speed", "--server", sock], text=True))
-assert "return 7;" in inspected.get("source", ""), inspected
+
+def run(*args):
+    return json.loads(subprocess.check_output([tool, *args], text=True))
+
+deadline = time.time() + 15
+inspected = None
+while time.time() < deadline:
+    inspected = run("inspect", "get_speed", "--server", sock)
+    if "return 7;" in inspected.get("source", ""):
+        break
+    time.sleep(0.1)
+assert inspected and "return 7;" in inspected.get("source", ""), inspected
 print("server refresh assertions passed")
+PY
+
+note "server sees new callers after a source edit without a manual scan"
+python3 - "$SERVE" << 'PY'
+import sys
+path = sys.argv[1] + "/src/logger.c"
+open(path, "w").write('#include "vehicle.h"\nint log_speed(void) { return get_speed(); }\n')
+print("rewrote logger.c to call get_speed")
+PY
+python3 - "$SERVE" "$TOOL" << 'PY'
+import json, subprocess, sys, time
+proj, tool = sys.argv[1], sys.argv[2]
+sock = proj + "/build/review.sock"
+
+def run(*args):
+    return json.loads(subprocess.check_output([tool, *args], text=True))
+
+deadline = time.time() + 15
+callers = None
+while time.time() < deadline:
+    callers = run("callers", "get_speed", "--server", sock, "--limit", "20")
+    files = {item["file"] for item in callers.get("callers", [])}
+    if "src/logger.c" in files and "src/controller.c" in files:
+        break
+    time.sleep(0.1)
+files = {item["file"] for item in callers.get("callers", [])}
+assert files >= {"src/controller.c", "src/logger.c"}, callers
+print("server source-edit caller assertions passed")
+PY
+
+note "server sees new callers after a header edit without a manual scan"
+python3 - "$SERVE" << 'PY'
+import sys
+path = sys.argv[1] + "/include/vehicle.h"
+open(path, "w").write(
+    "#pragma once\n"
+    "int get_speed(void);\n"
+    "static inline int peek_speed(void) { return get_speed(); }\n"
+)
+print("rewrote vehicle.h with a new caller")
+PY
+python3 - "$SERVE" "$TOOL" << 'PY'
+import json, subprocess, sys, time
+proj, tool = sys.argv[1], sys.argv[2]
+sock = proj + "/build/review.sock"
+
+def run(*args):
+    return json.loads(subprocess.check_output([tool, *args], text=True))
+
+deadline = time.time() + 15
+callers = None
+while time.time() < deadline:
+    callers = run("callers", "get_speed", "--server", sock, "--limit", "20")
+    files = {item["file"] for item in callers.get("callers", [])}
+    if "include/vehicle.h" in files:
+        break
+    time.sleep(0.1)
+files = {item["file"] for item in callers.get("callers", [])}
+assert "include/vehicle.h" in files, callers
+print("server header-edit caller assertions passed")
+PY
+
+note "live server reindexes a timestamp-preserving rewrite"
+python3 - "$SERVE" << 'PY'
+import os, sys
+path = sys.argv[1] + "/src/vehicle.c"
+before = os.stat(path)
+text = open(path).read()
+assert "return 7;" in text, text
+open(path, "w").write(text.replace("return 7;", "return 9;"))
+os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+after = os.stat(path)
+assert after.st_size == before.st_size, (after.st_size, before.st_size)
+assert after.st_mtime_ns == before.st_mtime_ns, (after.st_mtime_ns, before.st_mtime_ns)
+print("rewrote vehicle.c with preserved size and mtime")
+PY
+python3 - "$SERVE" "$TOOL" << 'PY'
+import json, subprocess, sys, time
+proj, tool = sys.argv[1], sys.argv[2]
+sock = proj + "/build/review.sock"
+deadline = time.time() + 15
+inspected = None
+while time.time() < deadline:
+    inspected = json.loads(subprocess.check_output(
+        [tool, "inspect", "get_speed", "--server", sock], text=True))
+    if "return 9;" in inspected.get("source", ""):
+        break
+    time.sleep(0.1)
+assert inspected and "return 9;" in inspected.get("source", ""), inspected
+print("timestamp-preserving live server assertions passed")
 PY
 
 note "server hash fallback reindexes a timestamp-preserving rewrite"
@@ -1518,8 +1639,8 @@ import os, sys
 path = sys.argv[1] + "/src/vehicle.c"
 before = os.stat(path)
 text = open(path).read()
-assert "return 7;" in text, text
-open(path, "w").write(text.replace("return 7;", "return 8;"))
+assert "return 9;" in text, text
+open(path, "w").write(text.replace("return 9;", "return 8;"))
 os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
 after = os.stat(path)
 assert after.st_size == before.st_size, (after.st_size, before.st_size)
@@ -1527,7 +1648,7 @@ assert after.st_mtime_ns == before.st_mtime_ns, (after.st_mtime_ns, before.st_mt
 print("rewrote vehicle.c with preserved size and mtime")
 PY
 "$TOOL" serve -p "$SERVE/build" --snapshot "$SERVE/build/review.db" --root "$SERVE" \
-  > "$SERVE/serve_mtime.out" 2> "$SERVE/serve_mtime.err" &
+  > "$WORKDIR/serve_mtime.out" 2> "$WORKDIR/serve_mtime.err" &
 SERVE_PID=$!
 python3 - "$SERVE" "$TOOL" << 'PY'
 import json, os, subprocess, sys, time
@@ -1536,7 +1657,7 @@ sock = proj + "/build/review.sock"
 deadline = time.time() + 30
 while time.time() < deadline and not os.path.exists(sock):
     time.sleep(0.05)
-assert os.path.exists(sock), open(proj + "/serve_mtime.err").read()
+assert os.path.exists(sock), open(os.path.dirname(proj) + "/serve_mtime.err").read()
 inspected = json.loads(subprocess.check_output(
     [tool, "inspect", "get_speed", "--server", sock], text=True))
 assert "return 8;" in inspected.get("source", ""), inspected
@@ -1554,6 +1675,8 @@ rows = []
 for proc in procs:
     out, err = proc.communicate(timeout=30)
     assert proc.returncode == 0, err
+    assert "locked" not in err.lower(), err
+    assert "database is locked" not in (out + err).lower(), (out, err)
     rows.append(json.loads(out))
 assert rows[0]["targets"] == rows[1]["targets"], rows
 print("concurrent server query assertions passed")
@@ -1565,6 +1688,119 @@ import os, sys
 sock = sys.argv[1] + "/build/review.sock"
 assert not os.path.exists(sock), sock
 print("socket cleanup assertions passed")
+PY
+
+note "include/exclude constrain scan and serve"
+PSERVE="$WORKDIR/pserve"
+mkdir -p "$PSERVE/include" "$PSERVE/src" "$PSERVE/src/generated"
+cat > "$PSERVE/include/shared.h" << 'EOF'
+#pragma once
+int shared_value(void);
+EOF
+cat > "$PSERVE/src/keep.c" << 'EOF'
+#include "shared.h"
+int keep(void) { return shared_value(); }
+EOF
+cat > "$PSERVE/src/generated/gen.c" << 'EOF'
+int generated_value(void) { return 3; }
+EOF
+cat > "$PSERVE/src/shared.c" << 'EOF'
+#include "shared.h"
+int shared_value(void) { return 7; }
+EOF
+write_db "$PSERVE" "$CC" "-std=c11" src/keep.c src/generated/gen.c src/shared.c
+"$TOOL" scan -p "$PSERVE/build" --snapshot "$PSERVE/build/review.db" --root "$PSERVE" \
+  --include 'src/**' --exclude 'src/generated/**' > "$PSERVE/scan.json" 2> "$PSERVE/scan.err"
+python3 - "$PSERVE" << 'PY'
+import json, sqlite3, sys
+proj = sys.argv[1]
+scan = json.load(open(proj + "/scan.json"))
+assert scan["translation_units"] == 2, scan
+con = sqlite3.connect(proj + "/build/review.db")
+files = {row[0] for row in con.execute("select file from compile_units")}
+assert files == {"src/keep.c", "src/shared.c"}, files
+names = {row[0] for row in con.execute("select name from symbols")}
+assert "keep" in names and "shared_value" in names, names
+assert "generated_value" not in names, names
+print("include/exclude scan for serve assertions passed")
+PY
+"$TOOL" serve -p "$PSERVE/build" --snapshot "$PSERVE/build/review.db" --root "$PSERVE" \
+  --include 'src/**' --exclude 'src/generated/**' \
+  > "$WORKDIR/pserve.out" 2> "$WORKDIR/pserve.err" &
+SERVE_PID=$!
+python3 - "$PSERVE" "$TOOL" "$WORKDIR/pserve.err" << 'PY'
+import json, os, sqlite3, subprocess, sys, time
+proj, tool, err_path = sys.argv[1], sys.argv[2], sys.argv[3]
+sock = proj + "/build/review.sock"
+snap = proj + "/build/review.db"
+deadline = time.time() + 30
+while time.time() < deadline and not os.path.exists(sock):
+    time.sleep(0.05)
+assert os.path.exists(sock), open(err_path).read()
+
+def run(*args):
+    return subprocess.run([tool, *args], text=True, capture_output=True)
+
+keep = run("inspect", "keep", "--server", sock)
+assert keep.returncode == 0, keep.stderr
+keep_json = json.loads(keep.stdout)
+assert keep_json["symbol"]["id"] == "urn:codelint:c:keep()", keep_json
+
+generated = run("inspect", "generated_value", "--server", sock)
+assert generated.returncode != 0, generated.stdout
+assert "unknown" in generated.stderr.lower() or "generated_value" in generated.stderr, generated.stderr
+
+def snapshot_id():
+    return sqlite3.connect(snap).execute(
+        "select value from meta where key='snapshot_id'").fetchone()[0]
+
+def reindex_lines():
+    return [line for line in open(err_path) if "reindexed " in line]
+
+before_id = snapshot_id()
+before_reindex = reindex_lines()
+path = proj + "/src/generated/gen.c"
+open(path, "w").write("int generated_value(void) { return 4; }\n")
+time.sleep(0.4)
+keep_again = run("inspect", "keep", "--server", sock)
+assert keep_again.returncode == 0, keep_again.stderr
+generated_again = run("inspect", "generated_value", "--server", sock)
+assert generated_again.returncode != 0, generated_again.stdout
+after_id = snapshot_id()
+after_reindex = reindex_lines()
+assert after_id == before_id, (after_id, before_id)
+assert after_reindex == before_reindex, (after_reindex, before_reindex)
+con = sqlite3.connect(snap)
+files = {row[0] for row in con.execute("select file from compile_units")}
+assert files == {"src/keep.c", "src/shared.c"}, files
+names = {row[0] for row in con.execute("select name from symbols")}
+assert "generated_value" not in names, names
+print("excluded path edit assertions passed")
+
+open(proj + "/include/shared.h", "a").write("\n// header change\n")
+deadline = time.time() + 15
+header_reindex = before_reindex
+while time.time() < deadline:
+    shared = run("inspect", "shared_value", "--server", sock)
+    assert shared.returncode == 0, shared.stderr
+    header_reindex = reindex_lines()
+    if header_reindex != before_reindex:
+        break
+    time.sleep(0.1)
+assert header_reindex != before_reindex, open(err_path).read()
+assert any("reindexed " in line and "reindexed 0 of" not in line for line in header_reindex[len(before_reindex):]), header_reindex
+shared_json = json.loads(run("inspect", "shared_value", "--server", sock).stdout)
+assert "return 7;" in shared_json.get("source", ""), shared_json
+callers = json.loads(run("callers", "shared_value", "--server", sock, "--limit", "20").stdout)
+assert any(item["file"] == "src/keep.c" for item in callers["callers"]), callers
+print("in-scope header reindex assertions passed")
+PY
+cleanup_serve
+python3 - "$PSERVE" << 'PY'
+import os, sys
+sock = sys.argv[1] + "/build/review.sock"
+assert not os.path.exists(sock), sock
+print("policy serve socket cleanup assertions passed")
 PY
 trap 'rm -rf "$WORKDIR"' EXIT
 
