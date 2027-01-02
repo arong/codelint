@@ -544,4 +544,48 @@ for request_id in (2000, 2001):
 assert elapsed < sleep_sec * 1.7, elapsed
 slow.close()
 print("mcp parallel lookup tests passed", round(elapsed, 3), "s")
+
+# A packaged server prefers the binary beside it over the project's build/bin.
+import shutil
+
+
+def write_marker_tool(path, marker):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as out:
+        out.write(f'#!/bin/sh\necho "{marker}" >&2\nexit 1\n')
+    os.chmod(path, 0o755)
+
+
+def resolved_marker(command, extra=()):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CPP_REVIEW_")}
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "cpp_review_scan", "arguments": {}}}
+    proc = subprocess.run(
+        [*command, "--root", packaged_proj, *extra],
+        input=json.dumps(request) + "\n",
+        capture_output=True, text=True, timeout=30, env=env, check=True,
+    )
+    return proc.stdout
+
+
+package = os.path.join(workdir, "package")
+packaged_proj = os.path.join(workdir, "packaged-proj")
+write_concurrent_project(packaged_proj, extra=0)
+write_marker_tool(os.path.join(packaged_proj, "build", "bin", "cpp-review-context"), "project-tool")
+write_marker_tool(os.path.join(package, "cpp-review-context"), "bundled-tool")
+write_marker_tool(os.path.join(workdir, "override-tool"), "override-tool")
+packaged_server = os.path.join(package, "cpp-review-mcp")
+shutil.copy(server, packaged_server)
+os.chmod(packaged_server, 0o755)
+link = os.path.join(workdir, "linked-mcp")
+os.symlink(packaged_server, link)
+
+for command in ([packaged_server], [link]):
+    output = resolved_marker(command)
+    assert "bundled-tool" in output, output
+output = resolved_marker([packaged_server], ["--tool", os.path.join(workdir, "override-tool")])
+assert "override-tool" in output, output
+output = resolved_marker([sys.executable, server])
+assert "project-tool" in output, output
+print("mcp bundled binary tests passed")
 PY

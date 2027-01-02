@@ -1,5 +1,5 @@
 #!/bin/bash
-# bundle_review_context.sh - Package the cpp-review-context binary
+# bundle_review_context.sh - Package the cpp-review-context binary and MCP server
 #
 # Creates a tarball for the LLVM used to build the binary.
 # Trunk publishes the Ubuntu 22.04 / LLVM 15 build.
@@ -70,6 +70,7 @@ fi
 PACKAGE_NAME="cpp-review-context-${DISTRO_ID}${DISTRO_VERSION}-LLVM${LLVM_VERSION}"
 PACKAGE_DIR="${OUTPUT_DIR}/${PACKAGE_NAME}"
 BINARY_PATH="${BUILD_DIR}/bin/cpp-review-context"
+MCP_SERVER_PATH="${PROJECT_ROOT}/tools/cpp-review-mcp/server.py"
 
 echo "========================================"
 echo "Creating cpp-review-context package"
@@ -87,6 +88,11 @@ if [ ! -x "${BINARY_PATH}" ]; then
     exit 1
 fi
 
+if [ ! -f "${MCP_SERVER_PATH}" ]; then
+    echo "ERROR: MCP server not found at ${MCP_SERVER_PATH}"
+    exit 1
+fi
+
 file "${BINARY_PATH}"
 if ldd "${BINARY_PATH}" | grep -q 'not found'; then
     echo "ERROR: cpp-review-context has unresolved shared libraries"
@@ -99,6 +105,11 @@ mkdir -p "${PACKAGE_DIR}"
 cp "${BINARY_PATH}" "${PACKAGE_DIR}/cpp-review-context"
 chmod +x "${PACKAGE_DIR}/cpp-review-context"
 echo "Copied: cpp-review-context"
+
+# The MCP server runs the binary in its own directory.
+cp "${MCP_SERVER_PATH}" "${PACKAGE_DIR}/cpp-review-mcp"
+chmod +x "${PACKAGE_DIR}/cpp-review-mcp"
+echo "Copied: cpp-review-mcp"
 
 RESOURCE_DIR=""
 for candidate in \
@@ -125,6 +136,7 @@ LLVM: ${LLVM_VERSION}
 ## Contents
 
 - \`cpp-review-context\` - C/C++ review context CLI built against LLVM ${LLVM_VERSION}
+- \`cpp-review-mcp\` - stdio MCP server that exposes the CLI to AI agents
 
 ## Requirements
 
@@ -132,10 +144,11 @@ LLVM: ${LLVM_VERSION}
 - LLVM ${LLVM_VERSION} runtime libraries used by this binary
 - Clang ${LLVM_VERSION} builtin headers
 - SQLite 3 runtime library
+- Python 3.10 or newer for \`cpp-review-mcp\`
 
 Install LLVM ${LLVM_VERSION} on ${DISTRO_ID} ${DISTRO_VERSION}:
 \`\`\`bash
-apt-get install clang-${LLVM_VERSION} llvm-${LLVM_VERSION} libclang-cpp${LLVM_VERSION} libsqlite3-0
+apt-get install clang-${LLVM_VERSION} llvm-${LLVM_VERSION} libclang-cpp${LLVM_VERSION} libsqlite3-0 python3
 \`\`\`
 
 \`scan\` injects the Clang resource directory recorded at build time${RESOURCE_DIR:+ (\`${RESOURCE_DIR}\`)}. That directory must exist on the machine that runs the binary. Installing \`clang-${LLVM_VERSION}\` from the same Ubuntu release provides it.
@@ -151,6 +164,26 @@ cd ${PACKAGE_NAME}
 \`\`\`
 
 The project needs a \`compile_commands.json\`. See the repository docs for lookup, callers, and diff.
+
+## MCP
+
+Keep \`cpp-review-mcp\` and \`cpp-review-context\` in the same directory. The server runs that binary and creates the snapshot on the first query.
+
+Add this to \`.cursor/mcp.json\` in your project, using the absolute path of the extracted directory:
+
+\`\`\`json
+{
+  "mcpServers": {
+    "cpp-review-context": {
+      "type": "stdio",
+      "command": "/opt/${PACKAGE_NAME}/cpp-review-mcp",
+      "args": ["--root", "\${workspaceFolder}"]
+    }
+  }
+}
+\`\`\`
+
+Other MCP clients can use the same command with an absolute project path for \`--root\`. The server looks for \`build/compile_commands.json\`, then \`compile_commands.json\` in the project root. Pass \`--compile-db <dir>\` for another location.
 
 ## License
 
