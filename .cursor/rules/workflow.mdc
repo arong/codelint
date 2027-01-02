@@ -46,3 +46,11 @@ gh pr create --base main --head feature/<short-name>
 ```
 
 When asked to "submit PR": create the PR, then `gh run watch --exit-status`, and fix CI before reporting done.
+
+## Merge
+
+Always squash merge. Do not use merge commits or rebase merges.
+
+```bash
+gh pr merge <number> --squash
+```
