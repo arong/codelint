@@ -131,6 +131,8 @@ class ReviewContext:
         env_tool = os.environ.get("CPP_REVIEW_CONTEXT")
         if env_tool:
             candidates.append(Path(env_tool))
+        # Release packages ship the matching binary beside this script.
+        candidates.append(Path(__file__).resolve().with_name("cpp-review-context"))
         candidates.append(self.root / "build" / "bin" / "cpp-review-context")
         return candidates
 
@@ -140,7 +142,7 @@ class ReviewContext:
             if candidate.is_file() and os.access(candidate, os.X_OK):
                 return candidate.resolve()
         # shutil.which() is expensive on some hosts. Use it only when the
-        # explicit path, CPP_REVIEW_CONTEXT, and build/bin are all missing.
+        # explicit path, CPP_REVIEW_CONTEXT, bundled, and build/bin are all missing.
         if all(not candidate.exists() for candidate in preferred):
             which = shutil.which("cpp-review-context")
             if which:
@@ -148,8 +150,9 @@ class ReviewContext:
                 if candidate.is_file() and os.access(candidate, os.X_OK):
                     return candidate.resolve()
         raise FileNotFoundError(
-            "cpp-review-context is not built. Run cmake --build build "
-            "--target cpp-review-context, or set CPP_REVIEW_CONTEXT."
+            "cpp-review-context was not found. Keep it beside this script, "
+            "build it with cmake --build build --target cpp-review-context, "
+            "or set CPP_REVIEW_CONTEXT."
         )
 
     def compile_db_dir(self) -> Path:

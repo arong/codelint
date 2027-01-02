@@ -20,15 +20,35 @@ cmake --build build --target cpp-review-context
 
 The project MCP config is [`.cursor/mcp.json`](../.cursor/mcp.json). Reload the Cursor window after the first checkout so the `cpp-review-context` server appears under MCP tools.
 
+### From a release package
+
+The trunk `cpp-review-context-Ubuntu22.04-LLVM15.tar.gz` ships this server as `cpp-review-mcp` beside the `cpp-review-context` binary. Keep both files in the same directory and install Python 3.10 or newer. Add this to `.cursor/mcp.json` in the project you want to review:
+
+```json
+{
+  "mcpServers": {
+    "cpp-review-context": {
+      "type": "stdio",
+      "command": "/opt/cpp-review-context-Ubuntu22.04-LLVM15/cpp-review-mcp",
+      "args": ["--root", "${workspaceFolder}"]
+    }
+  }
+}
+```
+
+Other MCP clients can use the same command with an absolute project path for `--root`.
+
+### Defaults
+
 The server looks for:
 
 | Item | Default |
 |------|---------|
-| Binary | `build/bin/cpp-review-context`, then `PATH` |
+| Binary | `cpp-review-context` beside the server script, then `build/bin/cpp-review-context`, then `PATH` |
 | Compilation database | `build/compile_commands.json`, then `./compile_commands.json` |
 | Snapshot | `<compile-db-dir>/review.db` |
 
-Override with `CPP_REVIEW_CONTEXT`, `CPP_REVIEW_COMPILE_DB`, `CPP_REVIEW_SNAPSHOT`, or `CPP_REVIEW_ROOT`.
+Override with `--tool`, `--compile-db`, `--snapshot`, and `--root`, or with `CPP_REVIEW_CONTEXT`, `CPP_REVIEW_COMPILE_DB`, `CPP_REVIEW_SNAPSHOT`, or `CPP_REVIEW_ROOT`.
 
 ## Tools
 
@@ -56,4 +76,4 @@ The first scan of this repository indexes the review CLI itself and can take a f
 bash tests/review/run_mcp_tests.sh
 ```
 
-The script starts the stdio server, lists tools, scans a generated C++ fixture, and checks lookup, callers, callees, usages, inspect, diff, Content-Length frames, and snapshot refresh. With a current snapshot it also checks that consecutive lookups do not rescan, a source edit scans at most once, two server processes can query a missing or stale snapshot without a database lock error, `compile_commands.json` still invalidates the snapshot, ping returns during a tool call, and parallel lookups are not serialized.
+The script starts the stdio server, lists tools, scans a generated C++ fixture, and checks lookup, callers, callees, usages, inspect, diff, Content-Length frames, and snapshot refresh. With a current snapshot it also checks that consecutive lookups do not rescan, a source edit scans at most once, two server processes can query a missing or stale snapshot without a database lock error, `compile_commands.json` still invalidates the snapshot, ping returns during a tool call, parallel lookups are not serialized, and a packaged server prefers the binary beside it.

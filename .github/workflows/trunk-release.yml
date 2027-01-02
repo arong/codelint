@@ -150,6 +150,40 @@ jobs:
           print("packaged cpp-review-context scan passed")
           PY
 
+      - name: Test packaged cpp-review-mcp
+        run: |
+          REVIEW_DIR=$(ls -d package-output/cpp-review-context-* | head -1)
+          SMOKE=/tmp/review-smoke
+          # No --tool: the server must find the binary packaged beside it.
+          python3 - "${REVIEW_DIR}/cpp-review-mcp" "${SMOKE}" << 'PY'
+          import json, os, subprocess, sys
+          server, root = sys.argv[1], sys.argv[2]
+          snapshot = os.path.join(root, "build", "mcp-review.db")
+          requests = [
+              {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                  "protocolVersion": "2025-03-26", "capabilities": {},
+                  "clientInfo": {"name": "trunk-smoke", "version": "0"}}},
+              {"jsonrpc": "2.0", "method": "notifications/initialized"},
+              {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": "cpp_review_scan", "arguments": {}}},
+          ]
+          proc = subprocess.run(
+              [server, "--root", root, "--snapshot", snapshot],
+              input="".join(json.dumps(r) + "\n" for r in requests),
+              capture_output=True, text=True, timeout=120)
+          print(proc.stderr)
+          assert proc.returncode == 0, proc
+          replies = {r["id"]: r for r in map(json.loads, proc.stdout.splitlines())}
+          assert replies[1]["result"]["serverInfo"]["name"] == "cpp-review-context", replies
+          result = replies[2]["result"]
+          assert not result.get("isError"), result
+          scan = json.loads(result["content"][0]["text"])
+          assert scan["translation_units"] == 1, scan
+          assert scan["translation_units_failed"] == 0, scan
+          assert os.path.isfile(snapshot), scan
+          print("packaged cpp-review-mcp scan passed")
+          PY
+
       - name: Upload release package artifact
         uses: actions/upload-artifact@v4
         with:
@@ -259,7 +293,7 @@ jobs:
 
           Assets:
           - \`codelint-core-Ubuntu22.04-LLVM15.tar.gz\`
-          - \`cpp-review-context-Ubuntu22.04-LLVM15.tar.gz\`
+          - \`cpp-review-context-Ubuntu22.04-LLVM15.tar.gz\` (CLI and MCP server)
           - VS Code extension VSIX
 
           This pre-release is overwritten on every push to \`main\`.
